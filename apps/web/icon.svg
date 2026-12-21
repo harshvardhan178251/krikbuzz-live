@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" role="img" aria-label="Krikbuzz cricket ball">
+  <rect width="192" height="192" rx="42" fill="#08111f"/>
+  <circle cx="96" cy="96" r="60" fill="#b3132a"/>
+  <circle cx="96" cy="96" r="60" fill="none" stroke="#7d0c1c" stroke-width="4"/>
+  <path d="M72 40 C50 66 50 126 72 152" fill="none" stroke="#f4d7c5" stroke-width="4"/>
+  <path d="M120 40 C142 66 142 126 120 152" fill="none" stroke="#f4d7c5" stroke-width="4"/>
+  <path d="M76 48 l10 6 M66 64 l12 3 M62 84 l13 1 M64 104 l12 -2 M70 124 l11 -5 M80 140 l9 -8" stroke="#f4d7c5" stroke-width="3" stroke-linecap="round"/>
+  <path d="M116 48 l-10 6 M126 64 l-12 3 M130 84 l-13 1 M128 104 l-12 -2 M122 124 l-11 -5 M112 140 l-9 -8" stroke="#f4d7c5" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="96" cy="96" r="14" fill="#c9ff3d" opacity=".95"/>
+  <path d="M89 96 h14 M96 89 v14" stroke="#08111f" stroke-width="3" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,600 @@
+/* Krikbuzz Live — mobile match centre client. No build step, no framework. */
+(() => {
+  'use strict';
+
+  const MATCH_ID = 'demo';
+  const LS = {
+    token: 'krikbuzz:token',
+    user: 'krikbuzz:user',
+    seq: `krikbuzz:lastSeq:${MATCH_ID}`,
+    score: `krikbuzz:score:${MATCH_ID}`,
+    tab: 'krikbuzz:tab',
+  };
+
+  const state = {
+    token: localStorage.getItem(LS.token) || '',
+    user: safeJson(localStorage.getItem(LS.user)),
+    match: null,
+    balls: [],
+    lastSeq: Number(localStorage.getItem(LS.seq) ?? -1) || -1,
+    leaderboard: [],
+    chat: [],
+    predictionState: null,
+    tab: localStorage.getItem(LS.tab) || 'feed',
+    ws: null,
+    reconnectDelay: 500,
+    caughtUp: false,
+    llm: '—',
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, cls, text) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  };
+  function safeJson(raw) {
+    try { return raw ? JSON.parse(raw) : null; } catch { return null; }
+  }
+  function escapeText(s) { return String(s); } // textContent everywhere, no innerHTML
+
+  /* --------------------------------- API ----------------------------------- */
+  async function api(path, options = {}) {
+    const headers = { ...(options.headers || {}) };
+    if (options.body && !headers['content-type']) headers['content-type'] = 'application/json';
+    if (state.token) headers.authorization = `Bearer ${state.token}`;
+    let response;
+    try {
+      response = await fetch(path, { ...options, headers });
+    } catch (err) {
+      throw new Error('Network unavailable. Showing the last known score.', { cause: err });
+    }
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const err = new Error(data.error || `Request failed (${response.status})`);
+      err.status = response.status;
+      throw err;
+    }
+    return data;
+  }
+
+  /* ------------------------------- connection ------------------------------- */
+  function setConnection(kind, text) {
+    const node = $('connection');
+    node.className = `conn conn--${kind}`;
+    $('connection-text').textContent = text;
+  }
+
+  function connect() {
+    if (state.ws && (state.ws.readyState === 0 || state.ws.readyState === 1)) return;
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = new URL(`${proto}//${location.host}/ws`);
+    url.searchParams.set('matchId', MATCH_ID);
+    url.searchParams.set('since', String(state.lastSeq));
+    if (state.token) url.searchParams.set('token', state.token);
+
+    setConnection('connecting', 'CONNECTING');
+    let ws;
+    try { ws = new WebSocket(url); }
+    catch { scheduleReconnect(); return; }
+    state.ws = ws;
+
+    ws.addEventListener('open', () => {
+      state.reconnectDelay = 500;
+      setConnection('connecting', 'SYNCING');
+    });
+
+    ws.addEventListener('message', (event) => {
+      let msg;
+      try { msg = JSON.parse(event.data); } catch { return; }
+      handleMessage(msg);
+    });
+
+    ws.addEventListener('close', () => {
+      state.ws = null;
+      state.caughtUp = false;
+      if (!navigator.onLine) setConnection('offline', 'OFFLINE');
+      else setConnection('connecting', 'RECONNECTING');
+      scheduleReconnect();
+    });
+
+    ws.addEventListener('error', () => { /* close handler drives reconnect */ });
+  }
+
+  function scheduleReconnect() {
+    const delay = Math.min(state.reconnectDelay, 8000);
+    state.reconnectDelay = Math.min(delay * 2, 8000);
+    setTimeout(connect, delay);
+  }
+
+  let overRefreshTimer = null;
+  function handleMessage(msg) {
+    switch (msg.type) {
+      case 'ball': {
+        if (msg.seq <= state.lastSeq) return; // dedup replay/live overlap
+        state.lastSeq = msg.seq;
+        localStorage.setItem(LS.seq, String(msg.seq));
+        localStorage.setItem(LS.score, JSON.stringify(msg.scoreboard));
+        state.balls.push(msg);
+        if (state.balls.length > 400) state.balls.splice(0, state.balls.length - 400);
+        renderScore();
+        renderFeed();
+        if (msg.isWicket) toast(`WICKET! ${msg.batter} out — ${msg.bowler} strikes`, 'wicket');
+        clearTimeout(overRefreshTimer);
+        overRefreshTimer = setTimeout(() => loadPredictionState().catch(() => {}), 250);
+        break;
+      }
+      case 'commentary': {
+        const ball = state.balls.find((b) => b.seq === msg.seq);
+        if (ball) { ball.commentary = msg.text; renderFeed(); }
+        break;
+      }
+      case 'replay_complete': {
+        state.caughtUp = true;
+        setConnection('live', 'LIVE');
+        if (msg.count > 0) toast(`Caught up — ${msg.count} missed ball${msg.count === 1 ? '' : 's'} replayed`, 'info');
+        break;
+      }
+      case 'snapshot': {
+        state.match = msg.match;
+        state.leaderboard = msg.leaderboard || [];
+        renderMatchMeta();
+        renderLeaderboard();
+        break;
+      }
+      case 'chat': {
+        if (!state.chat.some((c) => c.id === msg.id)) state.chat.push(msg);
+        if (state.chat.length > 200) state.chat.shift();
+        renderChat();
+        break;
+      }
+      case 'leaderboard':
+      case 'over_complete':
+      case 'prediction':
+        loadLeaderboard().catch(() => {});
+        loadPredictionState().catch(() => {});
+        break;
+      case 'wicket':
+        break; // handled on the ball message itself
+      case 'innings_end':
+        toast(`Innings end · ${msg.summary}`, 'info');
+        break;
+      case 'innings_summary':
+        toast(`AI highlights: ${msg.summary}`, 'info');
+        break;
+      case 'error':
+        toast(msg.error || 'Connection error', 'info');
+        break;
+      default:
+        break;
+    }
+  }
+
+  /* -------------------------------- rendering ------------------------------ */
+  function renderMatchMeta() {
+    const m = state.match;
+    if (!m) return;
+    $('match-title').textContent = `${m.teamA} vs ${m.teamB}`;
+    $('match-sub').textContent = m.name || 'Live demo match';
+    $('match-status').textContent = `LIVE · INNINGS ${m.innings || 1}`;
+  }
+
+  function renderScore() {
+    const all = state.balls;
+    const latest = all[all.length - 1];
+    const cached = safeJson(localStorage.getItem(LS.score));
+    const score = latest?.scoreboard || cached || { runs: 0, wickets: 0, overs: '0.0', runRate: '0.00', innings: 1 };
+    $('score-runs').textContent = score.runs;
+    $('score-wickets').textContent = score.wickets;
+    $('score-overs').textContent = score.overs;
+    $('score-rr').textContent = score.runRate;
+    $('score-last').textContent = latest ? `${latest.runs}${latest.isWicket ? ' W' : ''}` : '—';
+    if (latest || cached) $('feed-loading').hidden = true;
+    $('feed-empty').hidden = !!(latest || cached);
+    $('feed-count').textContent = latest
+      ? `${state.balls.length} ball${state.balls.length === 1 ? '' : 's'} · seq ${latest.seq}`
+      : 'Waiting for first ball…';
+
+    // Current-over strip: legal balls from the latest innings + over only.
+    const strip = $('over-strip');
+    strip.replaceChildren();
+    if (!latest) {
+      strip.appendChild(el('span', 'over-empty', 'No deliveries yet this innings'));
+      return;
+    }
+    const current = state.balls.filter((b) => b.innings === latest.innings && b.over === latest.over).slice(-6);
+    for (const b of current) {
+      let cls = 'ball-dot';
+      if (b.isWicket) cls += ' ball-dot--wicket';
+      else if (b.runs === 6) cls += ' ball-dot--six';
+      else if (b.runs === 4) cls += ' ball-dot--four';
+      else if (b.runs === 0) cls += ' ball-dot--dot';
+      else if (!b.isLegal) cls += ' ball-dot--extra';
+      strip.appendChild(el('span', cls, b.isWicket ? 'W' : b.runs));
+    }
+  }
+
+  function renderFeed() {
+    const feed = $('feed');
+    feed.replaceChildren();
+    const rows = state.balls.slice(-60).reverse();
+    for (const b of rows) {
+      let cls = 'ball-row';
+      if (b.isWicket) cls += ' ball-row--wicket';
+      else if (b.runs === 6) cls += ' ball-row--six';
+      else if (b.runs === 4) cls += ' ball-row--four';
+
+      const li = el('li', cls);
+      li.appendChild(el('span', 'ball-seq', `#${b.seq}`));
+      li.appendChild(el('span', 'ball-runs', b.isWicket ? 'W' : String(b.runs)));
+
+      const body = el('div', 'ball-body');
+      const commentary = b.commentary
+        ? el('p', 'ball-commentary', b.commentary)
+        : el('p', 'ball-commentary ball-commentary--pending', 'AI commentary loading…');
+      body.appendChild(commentary);
+      const overLabel = `${b.over}.${b.ballInOver}`;
+      body.appendChild(el('p', 'ball-meta', `${b.batter} → ${b.bowler} · over ${overLabel}${b.isLegal ? '' : ' · extra'}`));
+      li.appendChild(body);
+
+      li.appendChild(el('span', 'ball-score', `${b.scoreboard.runs}/${b.scoreboard.wickets} · ${b.scoreboard.overs} ov`));
+      feed.appendChild(li);
+    }
+  }
+
+  function renderLeaderboard() {
+    const list = state.leaderboard || [];
+    const predictBoard = $('predict-board');
+    if (predictBoard) {
+      predictBoard.replaceChildren();
+      if (!list.length) predictBoard.appendChild(el('p', 'muted', 'No predictions yet.'));
+      list.slice(0, 5).forEach((r, i) => {
+        const row = el('div', `board-item${state.user && r.userId === state.user.id ? ' board-item--me' : ''}`);
+        row.appendChild(el('span', `board-rank${i < 3 ? ' board-rank--top' : ''}`, String(i + 1)));
+        row.appendChild(el('span', 'board-name', r.name));
+        row.appendChild(el('span', 'board-points', `${r.points} pts`));
+        predictBoard.appendChild(row);
+      });
+    }
+    const body = $('board-body');
+    if (body) {
+      body.replaceChildren();
+      $('board-empty').hidden = list.length > 0;
+      list.forEach((r, i) => {
+        const tr = el('tr', state.user && r.userId === state.user.id ? 'is-me' : '');
+        const rank = el('td', `rank${i < 3 ? ' rank--top' : ''}`, String(i + 1));
+        tr.appendChild(rank);
+        tr.appendChild(el('td', '', r.name));
+        tr.appendChild(el('td', 'pts', String(r.points)));
+        tr.appendChild(el('td', '', String(r.correct)));
+        body.appendChild(tr);
+      });
+    }
+  }
+
+  function renderChat() {
+    const log = $('chat-log');
+    log.replaceChildren();
+    $('chat-empty').hidden = state.chat.length > 0;
+    for (const m of state.chat.slice(-100)) {
+      const mine = state.user && m.userId === state.user.id;
+      const row = el('div', `chat-msg${mine ? ' chat-msg--me' : ''}`);
+      row.appendChild(el('span', 'chat-who', `${m.userName}${mine ? ' (you)' : ''}`));
+      row.appendChild(el('p', 'chat-text', m.text));
+      row.appendChild(el('span', 'chat-time', new Date(m.createdAt).toLocaleTimeString()));
+      log.appendChild(row);
+    }
+    log.scrollTop = log.scrollHeight;
+    $('chat-rule').textContent = state.user
+      ? `Signed in as ${state.user.name} · ${5 - Math.min(5, recentChatCount())} of 5 messages left this window`
+      : 'Sign in to join the conversation.';
+  }
+
+  const chatTimestamps = [];
+  function recentChatCount() {
+    const cutoff = Date.now() - 10_000;
+    while (chatTimestamps.length && chatTimestamps[0] < cutoff) chatTimestamps.shift();
+    return chatTimestamps.length;
+  }
+
+  function renderPredictionState() {
+    const s = state.predictionState;
+    if (!s) return;
+    $('predict-over-label').textContent = `OVER ${s.openOver}`;
+    const locked = s.locked;
+    const badge = $('predict-lock');
+    badge.textContent = locked ? 'IN PROGRESS' : 'OPEN';
+    badge.className = `badge badge--${locked ? 'locked' : 'open'}`;
+    $('predict-status').textContent = state.user
+      ? (s.myPrediction ? `Your pick: ${s.myPrediction.bucket}${s.myPrediction.points !== null ? ` · ${s.myPrediction.points} pts` : ' · awaiting result'}` : 'Pick a bucket before the over starts')
+      : 'Sign in to make a prediction.';
+    document.querySelectorAll('.bucket').forEach((btn) => {
+      btn.disabled = !state.user;
+      btn.classList.toggle('is-selected', !!s.myPrediction && s.myPrediction.bucket === btn.dataset.bucket);
+    });
+  }
+
+  function renderAuth() {
+    const btn = $('auth-button');
+    btn.textContent = state.user ? state.user.name : 'Sign in';
+    $('chat-send').disabled = !state.user;
+  }
+
+  function toast(message, kind = 'info') {
+    const node = el('div', `toast toast--${kind}`, message);
+    $('toast-region').appendChild(node);
+    setTimeout(() => node.remove(), 5200);
+  }
+
+  /* --------------------------------- loaders -------------------------------- */
+  async function loadAll() {
+    try {
+      const [configRes, matchesRes, boardRes, chatRes, predRes] = await Promise.all([
+        api('/api/config'), api('/api/matches'), api(`/api/matches/${MATCH_ID}/leaderboard`),
+        api(`/api/matches/${MATCH_ID}/chat`), api(`/api/matches/${MATCH_ID}/predictions`),
+      ]);
+      state.llm = configRes.llm;
+      $('footer-llm').textContent = `AI: ${state.llm}`;
+      state.match = matchesRes.matches.find((m) => m.id === MATCH_ID) || matchesRes.matches[0];
+      state.leaderboard = boardRes.leaderboard;
+      state.chat = chatRes.messages;
+      state.predictionState = predRes.state;
+      renderMatchMeta();
+      renderLeaderboard();
+      renderChat();
+      renderPredictionState();
+      if (!state.balls.length && state.match && state.match.lastSeq > 0) {
+        const res = await api(`/api/matches/${MATCH_ID}/balls?since=${Math.max(0, state.match.lastSeq - 40)}`);
+        state.balls = res.balls;
+        state.lastSeq = Math.max(state.lastSeq, state.match.lastSeq);
+        renderScore();
+        renderFeed();
+      } else {
+        renderScore();
+        renderFeed();
+      }
+    } catch (err) {
+      console.warn('[load]', err);
+      const cached = safeJson(localStorage.getItem(LS.score));
+      if (cached) {
+        $('score-runs').textContent = cached.runs;
+        $('score-wickets').textContent = cached.wickets;
+        $('score-overs').textContent = cached.overs;
+        $('score-rr').textContent = cached.runRate;
+        $('feed-loading').hidden = true;
+        toast('Offline — showing last known score', 'info');
+      } else {
+        $('feed-loading').hidden = true;
+        $('feed-empty').hidden = false;
+        toast(err.message || 'Could not load match data', 'info');
+      }
+    }
+  }
+
+  async function loadLeaderboard() {
+    const res = await api(`/api/matches/${MATCH_ID}/leaderboard`);
+    state.leaderboard = res.leaderboard;
+    renderLeaderboard();
+  }
+
+  async function loadPredictionState() {
+    const res = await api(`/api/matches/${MATCH_ID}/predictions`);
+    state.predictionState = res.state;
+    renderPredictionState();
+  }
+
+  /* --------------------------------- actions -------------------------------- */
+  async function submitPrediction(bucket) {
+    if (!state.user) { openAuth(); return; }
+    const s = state.predictionState;
+    if (!s) return;
+    try {
+      await api(`/api/matches/${MATCH_ID}/predictions`, {
+        method: 'POST',
+        body: JSON.stringify({ innings: s.innings, over: s.openOver, bucket }),
+      });
+      $('predict-result').textContent = `Locked in: ${bucket} for over ${s.openOver}. Good luck!`;
+      await loadPredictionState();
+      await loadLeaderboard();
+    } catch (err) {
+      $('predict-result').textContent = err.message;
+    }
+  }
+
+  async function submitChat(text) {
+    chatTimestamps.push(Date.now());
+    try {
+      await api(`/api/matches/${MATCH_ID}/chat`, { method: 'POST', body: JSON.stringify({ text }) });
+    } catch (err) {
+      chatTimestamps.pop();
+      toast(err.message, err.status === 422 ? 'wicket' : 'info');
+    }
+    renderChat();
+  }
+
+  async function submitAsk(question) {
+    const box = $('ask-answer');
+    box.replaceChildren();
+    box.appendChild(el('p', 'muted', 'Checking the scorecard…'));
+    try {
+      const res = await api(`/api/matches/${MATCH_ID}/ask`, {
+        method: 'POST', body: JSON.stringify({ question }),
+      });
+      box.replaceChildren();
+      const refusal = /don't have that data/i.test(res.answer);
+      const card = el('div', `answer-card${refusal ? ' answer--refusal' : ''}`);
+      card.appendChild(el('p', '', res.answer));
+      card.appendChild(el('span', 'answer-source', refusal ? 'DATA NOT AVAILABLE · NO GUESS MADE' : 'GROUNDED IN LIVE MATCH DATA'));
+      box.appendChild(card);
+    } catch (err) {
+      box.replaceChildren();
+      box.appendChild(el('p', 'muted', err.message));
+    }
+  }
+
+  /* ----------------------------------- tabs --------------------------------- */
+  function setTab(tab) {
+    state.tab = tab;
+    localStorage.setItem(LS.tab, tab);
+    document.querySelectorAll('.tab').forEach((btn) => {
+      const active = btn.dataset.tab === tab;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+    document.querySelectorAll('.panel').forEach((panel) => {
+      const active = panel.id === `panel-${tab}`;
+      panel.classList.toggle('is-active', active);
+      panel.hidden = !active;
+    });
+  }
+
+  /* ---------------------------------- auth UI -------------------------------- */
+  let authMode = 'login';
+  function openAuth() {
+    $('auth-modal').hidden = false;
+    setTimeout(() => $('auth-email').focus(), 30);
+  }
+  function closeAuth() { $('auth-modal').hidden = true; }
+  function setAuthMode(mode) {
+    authMode = mode;
+    const signup = mode === 'signup';
+    $('auth-title').textContent = signup ? 'Create your account' : 'Welcome back';
+    $('auth-sub').textContent = signup ? 'Join fans predicting every over.' : 'Sign in to predict and chat with fans.';
+    $('auth-submit').textContent = signup ? 'Sign up' : 'Sign in';
+    $('auth-toggle').textContent = signup ? 'Already have an account? Sign in' : 'New here? Create an account';
+    $('auth-name').hidden = !signup;
+    $('auth-name-label').hidden = !signup;
+    $('auth-password').autocomplete = signup ? 'new-password' : 'current-password';
+    $('auth-error').hidden = true;
+  }
+
+  async function submitAuth(event) {
+    event.preventDefault();
+    const errorNode = $('auth-error');
+    errorNode.hidden = true;
+    const body = {
+      email: $('auth-email').value.trim(),
+      password: $('auth-password').value,
+    };
+    if (authMode === 'signup') body.name = $('auth-name').value.trim();
+    try {
+      const res = await api(`/api/auth/${authMode === 'signup' ? 'signup' : 'login'}`, {
+        method: 'POST', body: JSON.stringify(body),
+      });
+      state.token = res.token;
+      state.user = res.user;
+      localStorage.setItem(LS.token, state.token);
+      localStorage.setItem(LS.user, JSON.stringify(state.user));
+      renderAuth();
+      closeAuth();
+      $('auth-form').reset();
+      toast(`Welcome, ${state.user.name}!`, 'info');
+      await Promise.all([loadPredictionState(), loadLeaderboard()]);
+      connect(); // re-open socket with token for chat identity
+    } catch (err) {
+      errorNode.textContent = err.message;
+      errorNode.hidden = false;
+    }
+  }
+
+  function signOut() {
+    state.token = '';
+    state.user = null;
+    localStorage.removeItem(LS.token);
+    localStorage.removeItem(LS.user);
+    renderAuth();
+    renderPredictionState();
+    renderChat();
+    connect();
+  }
+
+  /* -------------------------------- listeners ------------------------------- */
+  function bindEvents() {
+    document.querySelectorAll('.tab').forEach((btn) => {
+      btn.addEventListener('click', () => setTab(btn.dataset.tab));
+    });
+
+    document.querySelectorAll('[data-close-modal]').forEach((node) => {
+      node.addEventListener('click', closeAuth);
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') closeAuth();
+    });
+
+    $('auth-button').addEventListener('click', () => {
+      if (state.user) signOut();
+      else { setAuthMode('login'); openAuth(); }
+    });
+    $('auth-toggle').addEventListener('click', () => setAuthMode(authMode === 'login' ? 'signup' : 'login'));
+    $('auth-form').addEventListener('submit', submitAuth);
+
+    document.querySelectorAll('.bucket').forEach((btn) => {
+      btn.addEventListener('click', () => submitPrediction(btn.dataset.bucket));
+    });
+
+    $('chat-form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      const input = $('chat-input');
+      const text = input.value.trim();
+      if (!text) return;
+      if (!state.user) { openAuth(); return; }
+      input.value = '';
+      submitChat(text);
+    });
+
+    $('ask-form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      const input = $('ask-input');
+      const question = input.value.trim();
+      if (question) submitAsk(question);
+    });
+    document.querySelectorAll('.suggestions button').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        $('ask-input').value = btn.dataset.q;
+        submitAsk(btn.dataset.q);
+      });
+    });
+
+    $('voice-ask').addEventListener('click', () => {
+      const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!Recognition) { toast('Voice input is not supported in this browser', 'info'); return; }
+      const rec = new Recognition();
+      rec.lang = 'en-IN';
+      rec.onresult = (event) => {
+        const text = event.results[0][0].transcript;
+        $('ask-input').value = text;
+        submitAsk(text);
+      };
+      rec.onerror = () => toast('Could not hear you — try typing', 'info');
+      rec.start();
+      toast('Listening…', 'info');
+    });
+
+    $('refresh-board').addEventListener('click', () => loadLeaderboard().catch(() => {}));
+    $('refresh-board-2').addEventListener('click', () => loadLeaderboard().catch(() => {}));
+
+    window.addEventListener('online', () => {
+      setConnection('connecting', 'RECONNECTING');
+      state.reconnectDelay = 500;
+      connect();
+      loadAll();
+    });
+    window.addEventListener('offline', () => setConnection('offline', 'OFFLINE'));
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+  }
+
+  /* ---------------------------------- start --------------------------------- */
+  setTab(state.tab);
+  renderAuth();
+  renderScore();
+  renderFeed();
+  renderLeaderboard();
+  bindEvents();
+  if (!navigator.onLine) setConnection('offline', 'OFFLINE');
+  loadAll();
+  connect();
+})();
