@@ -6,7 +6,8 @@ import {
 import {
   createUser, getUserByEmail, publicUser, listMatches, getMatch, matchSummary,
   getBallsSince, getPredictionState, insertPrediction, getPrediction,
-  getLeaderboard, insertChat, listChat, buildFacts, getInningsSummary,
+  getLeaderboard, getOverPredictions, getOverRunTotal, insertChat, listChat,
+  buildFacts, getInningsSummary,
 } from './db.js';
 import { hashPassword, verifyPassword, signToken, authenticate, requireAdmin, requestUser } from './auth.js';
 import { rateLimiter } from './ratelimit.js';
@@ -130,6 +131,18 @@ export function registerRoutes(app: FastifyInstance) {
         points: prediction.points,
       },
     });
+  });
+
+  app.get('/api/matches/:id/predictions/:over', async (req) => {
+    const { id, over } = req.params as { id: string; over: string };
+    requireMatch(id);
+    const innings = Number((req.query as any).innings) || getPredictionState(id).innings;
+    return {
+      innings,
+      over: Number(over),
+      actualRuns: getOverRunTotal(id, innings, Number(over)),
+      predictions: getOverPredictions(id, innings, Number(over)),
+    };
   });
 
   app.get('/api/matches/:id/leaderboard', async (req) => {

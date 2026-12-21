@@ -1,0 +1,95 @@
+# System design: concepts, drawbacks, and how we solve them
+
+## 1. Constraints and the SLA we designed for
+
+| Requirement | Target | How it is enforced |
+|---|---|---|
+| Live ball to every fan | < 1 s for 50 clients | In-process bus publish in the same tick; measured ~60–75 ms in `npm test`, ~0 ms in `npm run loadtest` |
+| No missed ball on reconnect | 100 % replay, ordered | `since` checkpoint + subscribe-before-replay + buffered live balls + seq dedup |
+| Correct scorecard | exact to the ball | Atomic seq + running totals stored on the ball row |
+| AI must not block feed | 0 ms on hot path | Outbox publish, then async bounded work queue for commentary |
+| AI must not invent stats | hard guardrail | Facts-only prompt + numeric post-check + refusal |
+|Always-on demo | ≥1 ball / 3 s forever | Singleton simulator with Redis leader lock |
+
+## 2. Architecture and one-ball data flow
+
+```
+simulator /admin simulate
+        │
+        ▼
+BEGIN IMMEDIATE ──► seq = matches.ball_counter + 1
+        │           INSERT balls (runs_after, wickets_after, legal_after)
+        │           INSERT outbox(type='ball', payload=ball)
+   COMMIT ►────────► flushOutbox() ──► local fan-out ──► every /ws socket
+        │                              └──────────────► Redis channel ──► other instances
+        └──────────► enqueueCommentary() ──► LLM worker ──► UPDATE commentary ──► commentary event
+```
+
+Predictions are settled in the same tick as the sixth legal ball; settlements publish `over_complete` and `leaderboard` events. Chat takes a separate path: rate limit → moderation → insert → fan-out.
+
+## 3. Concepts used, drawbacks, and mitigations
+
+| # | Concept | Where it appears | Drawback if used naively | How this system solves it |
+|---|---|---|---|---|
+| 1 | **Sequenced event log** | `balls.seq`, per-match counter in one transaction | Gaps/duplicates under concurrent writers break replay | `BEGIN IMMEDIATE` allocates seq, inserts ball and outbox atomically; `UNIQUE(match_id, seq)` is the backstop |
+| 2 | **Transactional outbox** | `outbox` table, `flushOutbox()` | Publish after commit can be lost on crash → fans never see the ball | Event committed with the ball; immediate flush + 1 s retry timer; at-least-once is safe because clients dedup by seq |
+| 3 | **Idempotent replay** | `?since=`, `replay_complete`, client `lastSeq` | A retried event can render twice | Every ball carries an increasing integer seq; both server and client drop `seq <= lastSeen` |
+| 4 | **Subscribe-before-replay** | `ws.ts` registration order | A ball landing between the snapshot query and "going live" is lost | Register listener first, buffer live events, replay, send boundary marker, flush buffer |
+| 5 | **Pub/sub fan-out** | `bus.ts`, Redis channel per match | Single node dies at ~10k–50k sockets; direct peer calls create O(N²) traffic | Each instance publishes once; each fans out to its own clients; no session affinity needed |
+| 6 | **Load balancing + stateless sessions** | shared DB/Redis, no in-memory session state | Sticky sessions pin fans to a dying node | All replay state is external; any instance can serve any reconnect |
+| 7 | **Sliding-window rate limit** | Redis sorted sets in `ratelimit.ts` | Fixed windows allow a burst across the boundary; local limits diverge across instances | Redis-backed sliding window shared by all instances; in-process fallback for single node |
+| 8 | **Bulkhead / bounded queue** | `jobs.ts` concurrency 2, retries | A slow LLM would stall ball delivery or exhaust memory | Commentary is isolated from the hot path with a bounded queue and a deterministic fallback |
+| 9 | **Circuit breaker (degraded mode)** | LLM mock fallback on error/timeout | Third-party outage takes down chat or commentary | Commentary falls back to a local generator; moderation falls back to a conservative local classifier |
+| 10 | **Guardrails / grounded generation** | `facts` + `guardAnswer()` | LLM invents runs, wickets, or names | Model sees only DB-derived facts; numeric post-check refuses any number not in facts |
+| 11 | **Leader election** | Redis `krikbuzz:sim-leader` lock with TTL | Two instances both simulate → duplicate balls and double scoring | Short TTL lock renewed every 3 s; only the leader ticks |
+| 12 | **Backpressure / slow consumers** | `ws.send` guarded, heartbeat + terminate | One stalled socket blocks the fan-out loop | `send()` never throws into the loop; dead connections are terminated after a missed pong |
+| 13 | **Thundering herd protection** | Redis replay cache path + DB indexes | 100k reconnects stampede the database | Replay is an indexed range scan and cached envelopes exist on each instance; connections are stateless |
+| 14 | **Read-your-writes scoreboard** | `runs_after` stored per ball | Recomputing by scan gives different answers to different clients | Each ball snapshot is stored atomically, so replay and live agree exactly |
+| 15 | **Least privilege / auth** | JWT, `requireAdmin`, seeded admin | Self-assigned admin or leaked hash | Signup always creates `fan`; admin is seeded; bcrypt hash never leaves the server |
+| 16 | **Defence in depth** | CSP, body cap, POST limit, moderation, WS payload cap | A single unchecked input path compromises the app | Independent controls at transport, HTTP, domain and AI layers |
+
+## 4. Capacity model: what actually breaks first at 100,000 fans
+
+Assume ~2 KB per ball frame, one ball every 3 s, and ~50 KB of kernel + heap state per open socket.
+
+- **Connections:** 100k × ~50 KB ≈ 5 GB just for socket state, plus file descriptors. A single Node process becomes unstable around 10k–50k connections. → **Fix:** 20+ instances behind an L4 balancer, no sticky sessions.
+- **Fan-out bandwidth:** 100k × 2 KB / 3 s ≈ 67 MB/s egress. This is the first *network* ceiling, not CPU. → **Fix:** regional instances, CDN/edge termination, and drop/limit consumers that cannot keep up.
+- **Reconnect storm:** 10 % of 100k reconnecting at once = 10k replay range scans. → **Fix:** per-instance replay cache, indexed `(match_id, seq)` queries, and jittered reconnect backoff in the client.
+- **AI cost:** 1 commentary + moderation per ball/event is fine at 3 s, but 100k Ask requests/min is not. → **Fix:** POST-only per-IP limit, bounded queue, cached answers for repeated questions, mock fallback.
+- **Database writes:** one insert per ball is trivially cheap; the writer is never the bottleneck. → **Fix:** keep writes single-writer (SQLite WAL) or move to Postgres with a single writer + read replicas.
+
+**First thing to break:** per-process connection/FD/memory limits — before the database and before the LLM.
+
+## 5. Consistency model
+
+- **Scoreboard:** strongly consistent within a ball — the snapshot is written in the same transaction as the event that carries it.
+- **Fan-out:** eventually consistent, strictly ordered per match. A fan may be milliseconds behind another fan, but never sees a later ball before an earlier one.
+- **Leaderboard:** eventually consistent; settled after the over completes, then pushed to all clients.
+- **AI commentary:** eventually consistent and explicitly separated from the live feed; a missing commentary line never means a missing ball.
+
+This is a deliberate CQRS-ish split: the write model is the ball/outbox tables; the read model is the per-ball snapshot plus cached leaderboard.
+
+## 6. Failure matrix
+
+| Failure | Effect | Recovery |
+|---|---|---|
+| Process crash after ball commit, before publish | Local fans miss one ball; outbox row stays unpublished | Retry timer publishes it; reconnect replay also fills the gap |
+| Redis down | Loses cross-instance fan-out and shared limits | Bus degrades to in-process fan-out; rate limiter falls back locally; simulator still runs |
+| LLM timeout | No instant commentary | Bounded queue retries, then deterministic mock line |
+| Client offline | UI shows last known score from localStorage | PWA service worker serves shell; WS reconnects with `since` and replays |
+| Stale client checkpoint | Could skip all future balls | Server clamps `since` to the current last seq |
+| Duplicate delivery | Extra render | seq dedup on client and server |
+| Two simulators | Duplicate balls | Redis leader lock with TTL |
+| Innings ends repeatedly | Spam of `innings_end` events | Persisted `innings_summaries` marker; innings advances once |
+
+## 7. Tradeoffs we consciously accepted
+
+- **SQLite over Postgres:** zero infrastructure and deterministic local startup. Costs: single-writer scaling, and multi-host deployments must migrate the isolated `db.ts` layer.
+- **Vanilla PWA over Next.js:** no build step, one origin, tiny attack surface. Costs: no SSR/SEO, which is irrelevant for an authenticated live match centre.
+- **Mock LLM by default:** fully functional with no key and no cost. Costs: less varied commentary until a real provider is configured.
+- **At-least-once events:** simpler and robust; requires idempotent consumers, which seq dedup already provides.
+- **Global POST rate limit by IP:** protects expensive endpoints but can penalise NAT-heavy crowds; tune `API_RATE_LIMIT` or move the limit to the edge.
+
+## 8. Next order of magnitude
+
+At ~1M concurrent fans: shard the pub/sub bus by `matchId` across regional clusters, replace SQLite with Postgres + read replicas, move replay to a Redis stream per match with a bounded retention window, push commentary through a durable external queue (Kafka/SQS), and terminate WebSocket connections at the edge so ball frames travel the shortest path to fans.

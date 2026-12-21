@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { config, DEMO_MATCH_ID } from './config.js';
 import { bucketForRuns, scorePrediction } from './scorecard.js';
+import { predictionWindow } from './prediction.js';
 import type { BallMessage, Bucket, PublicUser, Scoreboard } from './contracts.js';
 
 fs.mkdirSync(path.dirname(config.dbPath), { recursive: true });
@@ -91,6 +92,19 @@ CREATE TABLE IF NOT EXISTS innings_summaries (
   created_at INTEGER NOT NULL,
   PRIMARY KEY(match_id, innings)
 );
+
+-- Transactional outbox: the ball event is committed WITH the ball. A dispatch
+-- failure can never lose a notification; replay/seq dedup makes redelivery safe.
+CREATE TABLE IF NOT EXISTS outbox (
+  id TEXT PRIMARY KEY,
+  match_id TEXT NOT NULL,
+  seq INTEGER,
+  type TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  published_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox(published_at, created_at);
 `);
 
 export function publicUser(row: any): PublicUser {
@@ -214,6 +228,31 @@ export type BallInput = {
   wicketType: string | null;
 };
 
+// Injected by server.ts. Kept as a callback so db.ts never imports the bus.
+let eventPublisher: (matchId: string, type: string, payload: any) => void = () => {};
+export function setEventPublisher(fn: (matchId: string, type: string, payload: any) => void) {
+  eventPublisher = fn;
+}
+
+/** Publish committed outbox rows. At-least-once delivery; consumers dedup by seq. */
+export function flushOutbox(matchId?: string): number {
+  const rows = (matchId
+    ? db.prepare('SELECT * FROM outbox WHERE match_id=? AND published_at IS NULL ORDER BY created_at, rowid').all(matchId)
+    : db.prepare('SELECT * FROM outbox WHERE published_at IS NULL ORDER BY created_at, rowid').all()
+  ) as any[];
+  let sent = 0;
+  for (const row of rows) {
+    try {
+      eventPublisher(row.match_id, row.type, JSON.parse(row.payload));
+      db.prepare('UPDATE outbox SET published_at=? WHERE id=?').run(Date.now(), row.id);
+      sent++;
+    } catch {
+      break; // retry on the next tick
+    }
+  }
+  return sent;
+}
+
 /** Atomically allocate a per-match sequence number, insert the ball and update running totals. */
 export function insertBall(matchId: string, input: BallInput): BallMessage {
   const match = getMatch(matchId);
@@ -245,12 +284,17 @@ export function insertBall(matchId: string, input: BallInput): BallMessage {
     db.prepare('UPDATE matches SET ball_counter=?, current_innings=? WHERE id=?')
       .run(seq, input.innings, matchId);
     ballRow = db.prepare('SELECT * FROM balls WHERE match_id=? AND seq=?').get(matchId, seq);
+
+    const message = toBallMessage(ballRow);
+    db.prepare('INSERT INTO outbox (id,match_id,seq,type,payload,created_at) VALUES (?,?,?,?,?,?)')
+      .run(randomUUID(), matchId, seq, 'ball', JSON.stringify(message), Date.now());
     db.exec('COMMIT');
+    flushOutbox(matchId);
+    return message;
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
   }
-  return toBallMessage(ballRow);
 }
 
 export function getBallsSince(matchId: string, since: number): BallMessage[] {
@@ -324,25 +368,38 @@ export function settleOver(matchId: string, innings: number, over: number, actua
 }
 
 export function getOverRunTotal(matchId: string, innings: number, over: number): number {
-  const rows = db.prepare(
-    'SELECT runs FROM balls WHERE match_id=? AND innings=? AND over_no=? AND is_legal=1'
-  ).all(matchId, innings, over) as any[];
-  return rows.reduce((sum, r) => sum + Number(r.runs), 0);
+  // A fan predicts "runs in the next over" — that includes wides and no-balls,
+  // not just runs scored off legal deliveries.
+  const row = db.prepare(
+    'SELECT COALESCE(SUM(runs),0) AS total FROM balls WHERE match_id=? AND innings=? AND over_no=?'
+  ).get(matchId, innings, over) as any;
+  return Number(row?.total ?? 0);
 }
 
 export function getPredictionState(matchId: string, userId?: string) {
   const latest = getLatestBall(matchId);
-  const legalBalls = latest ? latest.scoreboard.legalBalls : 0;
-  const startedOver = Math.max(1, Math.floor(legalBalls / 6) + (legalBalls % 6 > 0 ? 1 : 0));
-  const nextOver = legalBalls % 6 === 0 ? startedOver : startedOver + 1;
-  const mine = userId ? getPrediction(matchId, userId, latest?.innings ?? 1, nextOver) : undefined;
+  const innings = latest?.innings ?? Number(getMatch(matchId)?.current_innings ?? 1);
+  const window = predictionWindow(latest ? latest.scoreboard.legalBalls : 0);
+  const mine = userId ? getPrediction(matchId, userId, innings, window.openOver) : undefined;
   return {
-    innings: latest?.innings ?? 1,
-    startedOver,
-    openOver: nextOver,
-    locked: legalBalls % 6 !== 0,
+    innings,
+    ...window,
     myPrediction: mine ? { bucket: mine.bucket as Bucket, points: mine.points } : null,
   };
+}
+
+/** Scored predictions for one over — used by the UI and by contract tests. */
+export function getOverPredictions(matchId: string, innings: number, over: number) {
+  const rows = db.prepare(`
+    SELECT p.bucket, p.points, u.id AS userId, u.name AS name
+    FROM predictions p JOIN users u ON u.id=p.user_id
+    WHERE p.match_id=? AND p.innings=? AND p.over_no=?
+    ORDER BY u.name COLLATE NOCASE
+  `).all(matchId, innings, over) as any[];
+  return rows.map((r) => ({
+    userId: r.userId, name: r.name, bucket: r.bucket as Bucket,
+    points: r.points === null ? null : Number(r.points),
+  }));
 }
 
 export function getLeaderboard(matchId: string): any[] {
@@ -409,33 +466,43 @@ export function getInningsSummary(matchId: string, innings: number): string | nu
 
 /* ---------------------------------- facts ---------------------------------- */
 
-export function buildFacts(matchId: string) {
+export function buildFacts(matchId: string, atInnings?: number) {
   const match = getMatch(matchId);
   if (!match) return null;
+  const innings = atInnings ?? Number(match.current_innings);
   const all = getAllBalls(matchId);
-  const latest = all[all.length - 1];
+  const inningsBalls = all.filter((b) => b.innings === innings);
+  const latest = inningsBalls[inningsBalls.length - 1];
   const score = latest?.scoreboard ?? {
-    runs: 0, wickets: 0, legalBalls: 0, overs: '0.0', runRate: '0.00', innings: 1, lastSeq: 0,
+    runs: 0, wickets: 0, legalBalls: 0, overs: '0.0', runRate: '0.00', innings, lastSeq: 0,
   };
 
+  // Every stat is scoped to ONE innings. Mixing innings would let the model
+  // answer "top scorer" with a player from a different batting side.
   const batterRows = db.prepare(`
     SELECT batter, SUM(batter_runs) AS runs, COUNT(*) AS balls_faced
-    FROM balls WHERE match_id=? GROUP BY batter ORDER BY runs DESC, batter ASC
-  `).all(matchId) as any[];
+    FROM balls WHERE match_id=? AND innings=? GROUP BY batter ORDER BY runs DESC, batter ASC
+  `).all(matchId, innings) as any[];
 
   const bowlerRows = db.prepare(`
-    SELECT bowler, SUM(wickets) AS wickets, SUM(runs) AS runs_conceded
-    FROM (SELECT bowler, is_wicket AS wickets, runs FROM balls WHERE match_id=?)
+    SELECT bowler, SUM(is_wicket) AS wickets, SUM(runs) AS runs_conceded
+    FROM balls WHERE match_id=? AND innings=?
     GROUP BY bowler ORDER BY wickets DESC, runs_conceded ASC
-  `).all(matchId) as any[];
+  `).all(matchId, innings) as any[];
 
   const extras = db.prepare(`
-    SELECT COALESCE(SUM(extra_runs),0) AS total FROM balls WHERE match_id=? AND extra_type IS NOT NULL
-  `).get(matchId) as any;
+    SELECT COALESCE(SUM(extra_runs),0) AS total FROM balls
+    WHERE match_id=? AND innings=? AND extra_type IS NOT NULL
+  `).get(matchId, innings) as any;
 
   const boundaries = db.prepare(`
     SELECT COALESCE(SUM(CASE WHEN runs=4 THEN 1 ELSE 0 END),0) AS fours,
            COALESCE(SUM(CASE WHEN runs=6 THEN 1 ELSE 0 END),0) AS sixes
+    FROM balls WHERE match_id=? AND innings=?
+  `).get(matchId, innings) as any;
+
+  const matchTotals = db.prepare(`
+    SELECT COALESCE(SUM(runs),0) AS runs, COALESCE(SUM(is_wicket),0) AS wickets
     FROM balls WHERE match_id=?
   `).get(matchId) as any;
 
@@ -445,7 +512,7 @@ export function buildFacts(matchId: string) {
       teamA: match.team_a as string,
       teamB: match.team_b as string,
       status: match.status as string,
-      innings: Number(match.current_innings),
+      innings,
     },
     score: {
       runs: score.runs,
@@ -454,11 +521,15 @@ export function buildFacts(matchId: string) {
       legalBalls: score.legalBalls,
       runRate: score.runRate,
     },
+    matchTotals: {
+      runs: Number(matchTotals?.runs ?? 0),
+      wickets: Number(matchTotals?.wickets ?? 0),
+    },
     topScorers: batterRows.map((r) => ({ batter: r.batter, runs: Number(r.runs), ballsFaced: Number(r.balls_faced) })),
     bowlers: bowlerRows.map((r) => ({ bowler: r.bowler, wickets: Number(r.wickets), runsConceded: Number(r.runs_conceded) })),
     extras: Number(extras?.total ?? 0),
     boundaries: { fours: Number(boundaries?.fours ?? 0), sixes: Number(boundaries?.sixes ?? 0) },
-    recentBalls: all.slice(-6).map((b) => ({
+    recentBalls: inningsBalls.slice(-6).map((b) => ({
       seq: b.seq, runs: b.runs, isWicket: b.isWicket, isLegal: b.isLegal,
       batter: b.batter, bowler: b.bowler, commentary: b.commentary,
     })),

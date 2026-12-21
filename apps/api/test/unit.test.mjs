@@ -5,6 +5,7 @@ const { bucketForRuns, scorePrediction, formatOvers, runRate, computeScorecard }
   await import('../src/scorecard.ts');
 const { guardAnswer, REFUSAL, MockProvider } = await import('../src/ai.ts');
 const { rateLimiter } = await import('../src/ratelimit.ts');
+const { predictionWindow } = await import('../src/prediction.ts');
 
 test('buckets map every run total to the right bucket', () => {
   assert.equal(bucketForRuns(0), '0-5');
@@ -39,6 +40,23 @@ test('overs and run rate use legal balls only', () => {
   assert.equal(card.overs, '0.3');
   assert.equal(card.wickets, 1);
   assert.equal(card.runRate, '24.00');
+});
+
+test('prediction window locks the started over and opens exactly the next one', () => {
+  const cases = [
+    [0, 0, 1, false],   // no ball: over 1 is open
+    [5, 1, 2, true],    // over 1 in progress: over 2 is open
+    [6, 1, 2, false],   // over 1 complete: over 2 is open (the old bug opened over 1 again)
+    [7, 2, 3, true],    // over 2 in progress: over 3 is open
+    [12, 2, 3, false],  // over 2 complete: over 3 is open
+    [13, 3, 4, true],
+  ];
+  for (const [balls, startedOver, openOver, locked] of cases) {
+    const w = predictionWindow(balls);
+    assert.equal(w.startedOver, startedOver, `startedOver at ${balls} legal balls`);
+    assert.equal(w.openOver, openOver, `openOver at ${balls} legal balls`);
+    assert.equal(w.locked, locked, `locked at ${balls} legal balls`);
+  }
 });
 
 test('AI guardrail rejects numbers that are not in the facts', () => {

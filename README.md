@@ -17,10 +17,12 @@ npm start
 Open **http://localhost:3000**. The demo match starts bowling immediately (one ball every ~2.8s, forever).
 
 ```bash
-npm test        # 17 unit + contract tests
+npm test        # 18 unit + contract tests
 npm run build   # TypeScript compile
 npm run loadtest # 50-client fan-out SLA check (server must be running)
 ```
+
+**Deployment:** see `DEPLOYMENT.md` (Docker image, Compose stack, TLS reverse proxy, env reference, backup/restore). **Design rationale and tradeoffs:** see `SYSTEM_DESIGN.md` (16 concepts with drawbacks and mitigations, 100k-fan capacity model, failure matrix).
 
 Demo accounts:
 
@@ -78,7 +80,8 @@ All responses are JSON. Protected routes use `Authorization: Bearer <token>`.
 | GET | `/api/matches/:id/balls?since=<seq>` | — | every ball **after** `seq`, ascending |
 | GET | `/api/matches/:id/scoreboard` | — | runs, wickets, overs, run rate |
 | POST | `/api/matches/:id/predictions` | fan | `{innings,over,bucket}` where bucket is `0-5`, `6-10`, `11+` |
-| GET | `/api/matches/:id/predictions` | — | open over, lock state, my pick |
+| GET | `/api/matches/:id/predictions` | — | open over, lock state, my pick, completed overs |
+| GET | `/api/matches/:id/predictions/:over` | — | scored picks for one over and its actual runs |
 | GET | `/api/matches/:id/leaderboard` | — | ranked fans, points, correct picks |
 | POST | `/api/matches/:id/chat` | fan | `{text}`, 5 per 10 s, AI moderated |
 | GET | `/api/matches/:id/chat` | — | recent messages |
@@ -115,6 +118,8 @@ The client persists `lastSeq` in `localStorage`. On reconnect it opens `/ws?matc
 
 Because registration happens before the snapshot is taken, there is no window where a ball can be "neither replayed nor live". Balls carry `runs_after / wickets_after / legal_after` computed in the same transaction as the insert, so every replayed ball renders the exact scoreboard as it was at that instant.
 
+Durability is handled with a **transactional outbox**: the ball event is inserted in the same transaction as the ball itself, flushed immediately, and retried every second if publishing fails. A crash between commit and publish therefore cannot lose a notification — and at-least-once delivery is safe because seq dedup makes redelivery idempotent.
+
 ### 2. Correct scorecard
 
 `runs = SUM(runs)`, `wickets = COUNT(is_wicket)`, `legal_balls = COUNT(is_legal)`, `overs = floor(legal/6) + "." + legal%6`, `run rate = runs / (legal/6)`. Wides and no-balls add runs but **do not** consume a legal ball. Sequences come from a per-match counter updated inside the same `BEGIN IMMEDIATE` transaction as the ball insert — no gaps, no duplicates, even under concurrent `/simulate` calls.
@@ -131,7 +136,7 @@ Commentary is generated from a single ball object only (batter, bowler, runs, wi
 
 ### 4. Predictions
 
-The open over is `nextOver = floor(legal/6)+1` when `legal % 6 === 0`, otherwise `startedOver+1`. A `UNIQUE(match, user, innings, over)` constraint enforces one pick per fan per over; the API also returns 409 for a duplicate or for an over that has already started. When the sixth legal ball of an over lands, the over's legal runs are summed and picks are scored **10** for the right bucket, **3** for an adjacent bucket, **0** otherwise. The leaderboard is a SQL `SUM(points)` and is pushed to clients over the socket after each settlement.
+The window is a pure function in `src/prediction.ts`: with `L` legal balls, `completedOvers = floor(L/6)` and an over is in progress when `L % 6 > 0`; the open over is `completedOvers + (inProgress ? 2 : 1)`. This fixes the boundary case where a completed over was incorrectly reopened. A `UNIQUE(match, user, innings, over)` constraint enforces one pick per fan per over; the API also returns 409 for a duplicate or for an over that has already started. When the sixth legal ball lands, **all** runs in the over (including extras) are summed and picks are scored **10** for the right bucket, **3** for an adjacent bucket, **0** otherwise. The leaderboard is a SQL `SUM(points)` and is pushed to clients over the socket after each settlement.
 
 ### 5. Chat
 
@@ -161,7 +166,7 @@ Both instances publish each ball to `krikbuzz:match:demo`; each fans out to its 
 
 ## Tests
 
-`npm test` runs 17 tests with Node's built-in test runner:
+`npm test` runs 18 tests with Node's built-in test runner:
 
 - **Unit:** bucket boundaries, 10/3/0 scoring, legal-ball overs and run rate, AI numeric guardrail, moderation rules, commentary grounding, rate limiter.
 - **Contract:** health, signup/login/roles, admin-only simulate, sequenced balls and `since` replay, WebSocket replay order + live delivery, **50 clients receive one ball in <1 s**, prediction lock/duplicate/scoring, chat 429/422/realtime, grounded Ask + refusal, static PWA served.

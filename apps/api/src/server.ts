@@ -3,10 +3,10 @@ import path from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
-import { config } from './config.js';
+import { config, isProduction } from './config.js';
 import { bus } from './bus.js';
 import { rateLimiter } from './ratelimit.js';
-import { seed, setCommentaryPublisher } from './db.js';
+import { seed, setCommentaryPublisher, setEventPublisher, flushOutbox } from './db.js';
 import { registerRoutes } from './routes.js';
 import { registerWebSocket } from './ws.js';
 import { startSimulator, stopSimulator } from './simulator.js';
@@ -55,6 +55,7 @@ export async function buildServer(options: BuildOptions = {}): Promise<FastifyIn
   setCommentaryPublisher((matchId, seq, text) => {
     bus.publish(matchId, 'commentary', { seq, text });
   });
+  setEventPublisher((matchId, type, payload) => bus.publish(matchId, type, payload));
 
   await bus.init();
   await rateLimiter.init();
@@ -65,8 +66,38 @@ export async function buildServer(options: BuildOptions = {}): Promise<FastifyIn
     trustProxy: true,
   });
 
-  await app.register(cors, { origin: true, credentials: true });
+  await app.register(cors, {
+    origin: config.corsOrigin ? config.corsOrigin.split(',').map((s) => s.trim()) : !isProduction,
+    credentials: !!config.corsOrigin,
+  });
   await app.register(websocket, { options: { maxPayload: 64 * 1024 } });
+
+  // Cheap, generic hardening headers. CSP allows only same-origin assets and
+  // same-origin (upgraded) WebSocket connections; no inline scripts.
+  app.addHook('onSend', async (_req, reply, payload) => {
+    reply.header('x-content-type-options', 'nosniff');
+    reply.header('x-frame-options', 'SAMEORIGIN');
+    reply.header('referrer-policy', 'no-referrer');
+    reply.header('content-security-policy',
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
+      "connect-src 'self' ws: wss:; manifest-src 'self'; worker-src 'self'; object-src 'none'; " +
+      "base-uri 'self'; frame-ancestors 'self'");
+    return payload;
+  });
+
+  // Protect expensive write/AI endpoints from a single hostile IP. Reads stay
+  // unlimited so scoreboard polling and 50-client reconnect storms are not hurt.
+  app.addHook('onRequest', async (req, reply) => {
+    const route = req.url.split('?')[0];
+    if (req.method !== 'POST' || !route.startsWith('/api/')) return;
+    const result = await rateLimiter.check(`api-post:${req.ip}`, config.apiRateLimit, 60_000);
+    if (!result.allowed) {
+      return reply.code(429).send({
+        error: 'Too many requests',
+        retryAfterMs: Math.ceil(result.retryAfterMs),
+      });
+    }
+  });
 
   registerRoutes(app);
   await registerWebSocket(app);
@@ -92,15 +123,25 @@ export async function buildServer(options: BuildOptions = {}): Promise<FastifyIn
   return app;
 }
 
+let outboxTimer: ReturnType<typeof setInterval> | null = null;
+
 export async function start() {
-  const app = await buildServer();
+  const app = await buildServer({ logger: config.logLevel === 'debug' });
   await app.listen({ port: config.port, host: config.host });
+  // Safety net: anything that failed to publish on the hot path is retried here.
+  outboxTimer = setInterval(() => {
+    try { flushOutbox(); } catch { /* retried on the next tick */ }
+  }, 1000);
+  outboxTimer.unref?.();
   console.log(`[krikbuzz] listening on http://${config.host}:${config.port}`);
   await startSimulator();
   return app;
 }
 
 export async function shutdown(app?: FastifyInstance) {
+  if (outboxTimer) clearInterval(outboxTimer);
+  outboxTimer = null;
   stopSimulator();
+  try { flushOutbox(); } catch { /* best effort on shutdown */ }
   await app?.close();
 }

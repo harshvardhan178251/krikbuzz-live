@@ -1,5 +1,5 @@
 import { getLlm, MockProvider } from './ai.js';
-import { setCommentary, buildFacts, saveInningsSummary } from './db.js';
+import { setCommentary, saveInningsSummary, type Facts } from './db.js';
 import { bus } from './bus.js';
 import type { BallMessage } from './contracts.js';
 
@@ -60,9 +60,8 @@ export function enqueueCommentary(matchId: string, ball: BallMessage) {
   });
 }
 
-export function enqueueInningsSummary(matchId: string, innings: number) {
+export function enqueueInningsSummary(matchId: string, innings: number, facts: Facts | null) {
   queue.push(async () => {
-    const facts = buildFacts(matchId);
     if (!facts) return;
     let summary: string;
     try {

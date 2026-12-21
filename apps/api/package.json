@@ -6,6 +6,7 @@
   "main": "dist/server.js",
   "scripts": {
     "start": "tsx src/run.ts",
+    "start:prod": "node dist/run.js",
     "dev": "tsx watch src/run.ts",
     "test": "node --import tsx --test test/*.test.mjs",
     "build": "tsc -p tsconfig.json"

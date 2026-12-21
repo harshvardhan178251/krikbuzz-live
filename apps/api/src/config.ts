@@ -57,6 +57,9 @@ export const config = {
   simIntervalMs: intEnv('SIM_INTERVAL_MS', 2800),
   inningsBalls: intEnv('INNINGS_BALLS', 36),
   redisUrl: process.env.REDIS_URL || '',
+  corsOrigin: process.env.CORS_ORIGIN || '',
+  apiRateLimit: intEnv('API_RATE_LIMIT', 300),
+  logLevel: process.env.LOG_LEVEL || 'info',
   llm: {
     provider: (process.env.LLM_PROVIDER || (process.env.LLM_KEY ? 'openai-compatible' : 'mock')).toLowerCase(),
     key: process.env.LLM_KEY || '',
@@ -66,5 +69,21 @@ export const config = {
   },
   webDir: path.join(ROOT_DIR, 'apps', 'web'),
 };
+
+export const isProduction = (process.env.NODE_ENV || '').toLowerCase() === 'production';
+
+// Fail fast on unsafe deployment configuration rather than shipping a default
+// secret that everyone on the internet knows.
+if (isProduction) {
+  if (config.jwtSecret.length < 32 || config.jwtSecret.startsWith('krikbuzz-dev')) {
+    throw new Error('JWT_SECRET must be set to a random string of at least 32 characters in production');
+  }
+  if (config.adminPassword === 'admin123') {
+    throw new Error('ADMIN_PASSWORD must be changed from its development default in production');
+  }
+  if (!config.redisUrl) {
+    console.warn('[config] Redis is not configured — this instance can only fan out to its own connected fans');
+  }
+}
 
 export const DEMO_MATCH_ID = 'demo';

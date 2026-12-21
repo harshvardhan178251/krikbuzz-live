@@ -3,7 +3,8 @@ import { bus } from './bus.js';
 import { enqueueCommentary, enqueueInningsSummary } from './jobs.js';
 import {
   getMatch, insertBall, settleOver, getOverRunTotal, getInningsStats,
-  getLegalInOver, buildFacts, saveInningsSummary, setCurrentInnings, type BallInput,
+  getLegalInOver, buildFacts, saveInningsSummary, getInningsSummary,
+  setCurrentInnings, type BallInput,
 } from './db.js';
 import { bucketForRuns } from './scorecard.js';
 import type { BallMessage } from './contracts.js';
@@ -72,8 +73,8 @@ export function recordBall(matchId = DEMO_MATCH_ID, force?: Forced): BallMessage
   };
   const ball = insertBall(matchId, input);
 
-  // 1) Live path: fan out immediately. AI is never involved here.
-  bus.publish(matchId, 'ball', ball);
+  // 1) Live path: insertBall committed an outbox event in the SAME transaction
+  //    and flushes it immediately. No AI call ever sits on this path.
   // 2) Async path: commentary is generated in a worker and published later.
   enqueueCommentary(matchId, ball);
 
@@ -92,8 +93,11 @@ export function recordBall(matchId = DEMO_MATCH_ID, force?: Forced): BallMessage
   }
 
   const updated = getInningsStats(matchId, innings);
-  if (updated.legal >= config.inningsBalls || updated.wickets >= 10) {
-    const facts = buildFacts(matchId);
+  const inningsComplete = updated.legal >= config.inningsBalls || updated.wickets >= 10;
+  // Guard with a persisted marker: without this, EVERY ball after an innings
+  // ends would re-publish "innings_end" forever.
+  if (inningsComplete && !getInningsSummary(matchId, innings)) {
+    const facts = buildFacts(matchId, innings);
     if (facts) {
       const summary = [
         `${facts.score.runs}/${facts.score.wickets} in ${facts.score.overs} overs`,
@@ -102,9 +106,9 @@ export function recordBall(matchId = DEMO_MATCH_ID, force?: Forced): BallMessage
       ].join(' | ');
       saveInningsSummary(matchId, innings, summary);
       bus.publish(matchId, 'innings_end', { innings, summary, score: facts.score });
-    }
-    enqueueInningsSummary(matchId, innings);
-    if (innings < 2) {
+      enqueueInningsSummary(matchId, innings, facts);
+      // The demo is an endless exhibition: alternate innings forever instead
+      // of getting stuck in a completed innings.
       setCurrentInnings(matchId, innings + 1);
       bus.publish(matchId, 'innings_start', { innings: innings + 1 });
     }

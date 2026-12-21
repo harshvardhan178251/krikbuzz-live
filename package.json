@@ -9,6 +9,7 @@
   ],
   "scripts": {
     "start": "npm run start --workspace @krikbuzz/api",
+    "start:prod": "node apps/api/dist/run.js",
     "dev": "npm run dev --workspace @krikbuzz/api",
     "test": "npm run test --workspace @krikbuzz/api",
     "build": "npm run build --workspace @krikbuzz/api",

@@ -131,6 +131,11 @@ test('admin-only simulation is enforced on the server', async () => {
   assert.equal(asAdmin.status, 200);
   assert.equal(asAdmin.body.ball.type, 'ball');
   assert.ok(Number.isInteger(asAdmin.body.ball.seq));
+
+  // The ball event was committed with the ball and dispatched from the outbox.
+  const { db } = await import('../src/db.ts');
+  const pending = db.prepare('SELECT COUNT(*) AS c FROM outbox WHERE published_at IS NULL').get();
+  assert.equal(Number(pending.c), 0, 'outbox is drained');
 });
 
 test('WebSocket: replay missed balls in order, then deliver live balls', async () => {
@@ -156,6 +161,13 @@ test('WebSocket: replay missed balls in order, then deliver live balls', async (
   await waitUntil(() => client.messages.some((m) => m.type === 'ball' && m.seq === live.body.ball.seq));
   const ballMessages = client.messages.filter((m) => m.type === 'ball').map((m) => m.seq);
   assert.equal(new Set(ballMessages).size, ballMessages.length, 'no duplicate seqs');
+
+  // A stale checkpoint from a reset database must not freeze a client out.
+  const future = await openWs('matchId=demo&since=999999');
+  await waitUntil(() => future.messages.some((m) => m.type === 'replay_complete'));
+  const next = await request('POST', '/api/matches/demo/simulate', { runs: 1 }, adminToken);
+  await waitUntil(() => future.messages.some((m) => m.type === 'ball' && m.seq === next.body.ball.seq));
+  future.ws.close();
   client.ws.close();
 });
 
@@ -203,19 +215,26 @@ test('predictions: one per fan per over, locking and scoring', async () => {
   }, fanToken);
   assert.equal(lockedAttempt.status, 409, 'started over is locked');
 
-  // Finish the over so predictions are scored.
-  for (let i = 0; i < 8; i++) {
+  // Finish the predicted over so picks are scored exactly once.
+  for (let i = 0; i < 20; i++) {
     const s = (await request('GET', '/api/matches/demo/predictions', null, fanToken)).body.state;
-    if (s.openOver !== openOver || s.startedOver > openOver) break;
-    const detail = (await request('GET', '/api/matches/demo/scoreboard')).body.scoreboard;
-    const legalInOver = detail.legalBalls % 6;
-    if (legalInOver === 0 && s.startedOver >= openOver) break;
+    // openOver advances as soon as the next over *starts*; completedOvers is
+    // the signal that the predicted over has actually finished and been scored.
+    if (s.innings !== state.innings || s.completedOvers >= openOver) break;
     await request('POST', '/api/matches/demo/simulate', { runs: 1 }, adminToken);
   }
+  const settled = await request('GET', `/api/matches/demo/predictions/${openOver}?innings=${state.innings}`);
+  assert.equal(settled.status, 200);
+  const minePick = settled.body.predictions.find((p) => p.userId === fan.id);
+  assert.ok(minePick, 'prediction exists for that over');
+  assert.notEqual(minePick.points, null, 'prediction has been scored');
+  const { scorePrediction } = await import('../src/scorecard.ts');
+  assert.equal(minePick.points, scorePrediction(settled.body.actualRuns, minePick.bucket));
+
   const board = await request('GET', '/api/matches/demo/leaderboard');
   const mine = board.body.leaderboard.find((r) => r.userId === fan.id);
   assert.ok(mine, 'fan appears on the leaderboard');
-  assert.ok(mine.predictions >= 1, 'prediction is recorded');
+  assert.equal(mine.points, minePick.points, 'leaderboard reflects the scored prediction');
 });
 
 test('chat: rate limit, AI moderation (422) and realtime broadcast', async () => {

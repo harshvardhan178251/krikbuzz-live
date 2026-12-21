@@ -40,9 +40,12 @@ export async function registerWebSocket(app: FastifyInstance) {
       return;
     }
 
-    const since = rawSince !== null && Number.isFinite(Number(rawSince)) ? Number(rawSince) : null;
     const all = getAllBalls(matchId);
     const latestSeq = all.length ? all[all.length - 1].seq : 0;
+    const requested = rawSince !== null && Number.isFinite(Number(rawSince)) ? Number(rawSince) : null;
+    // A stale/foreign checkpoint (e.g. localStorage from a reset database)
+    // must not freeze the client out of all future live balls.
+    const since = requested === null ? null : Math.max(-1, Math.min(requested, latestSeq));
     const baseline = since === null ? Math.max(-1, latestSeq - 100) : since;
     const missed: BallMessage[] = since === null
       ? all.filter((b) => b.seq > baseline)

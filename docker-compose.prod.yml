@@ -1,0 +1,45 @@
+services:
+  api:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOST: 0.0.0.0
+      # Required in production — the app refuses to boot with default values.
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to a random 32+ char string}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set a strong ADMIN_PASSWORD}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@krikbuzz.local}
+      CORS_ORIGIN: ${CORS_ORIGIN:-}
+      REDIS_URL: redis://redis:6379
+      SIM_INTERVAL_MS: ${SIM_INTERVAL_MS:-2800}
+      INNINGS_BALLS: ${INNINGS_BALLS:-36}
+      LLM_PROVIDER: ${LLM_PROVIDER:-mock}
+      LLM_KEY: ${LLM_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.groq.com/openai/v1}
+      LLM_MODEL: ${LLM_MODEL:-llama-3.3-70b-versatile}
+      API_RATE_LIMIT: ${API_RATE_LIMIT:-300}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    volumes:
+      - krikbuzz-data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 2s
+      retries: 10
+
+volumes:
+  krikbuzz-data:
+  redis-data:
