@@ -1,0 +1,23 @@
+{
+  "name": "krikbuzz-live",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Krikbuzz Live - a real-time cricket match centre",
+  "workspaces": [
+    "apps/api"
+  ],
+  "scripts": {
+    "start": "npm run start --workspace @krikbuzz/api",
+    "dev": "npm run dev --workspace @krikbuzz/api",
+    "test": "npm run test --workspace @krikbuzz/api",
+    "build": "npm run build --workspace @krikbuzz/api",
+    "loadtest": "node scripts/load-test.mjs"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "devDependencies": {
+    "patchright": "^1.66.1"
+  }
+}
