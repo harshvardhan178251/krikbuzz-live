@@ -288,5 +288,10 @@ export function getLlm(): LlmProvider {
   return provider;
 }
 
+/** Tells judges and operators whether a real LLM is active or the fallback mock. */
+export function llmMode(): 'live' | 'mock' {
+  return config.llm.key && config.llm.provider === 'openai-compatible' ? 'live' : 'mock';
+}
+
 /** Used by tests to force a deterministic provider. */
 export function setLlm(p: LlmProvider) { provider = p; }

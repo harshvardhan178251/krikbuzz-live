@@ -29,9 +29,14 @@ export const askSchema = z.object({
 });
 
 export const simulateSchema = z.object({
-  runs: z.coerce.number().int().min(0).max(6).optional(),
+  runs: z.coerce.number().int().min(0).max(12).optional(),
+  batterRuns: z.coerce.number().int().min(0).max(6).optional(),
   wicket: z.boolean().optional(),
-  extra: z.enum(['wide', 'noball']).optional(),
+  wicketType: z.enum([
+    'caught', 'bowled', 'lbw', 'run out', 'stumped', 'hit wicket',
+    'retired out', 'obstructing the field',
+  ]).optional(),
+  extra: z.enum(['wide', 'noball', 'bye', 'legbye', 'penalty', 'overthrow']).optional(),
 }).default({});
 
 export type PublicUser = {
@@ -47,6 +52,7 @@ export type BallMessage = {
   seq: number;
   id: string;
   matchId: string;
+  cycle: number;
   innings: number;
   over: number;
   ballInOver: number;
@@ -57,8 +63,11 @@ export type BallMessage = {
   extraRuns: number;
   extraType: string | null;
   isLegal: boolean;
+  isDelivery: boolean;
   isWicket: boolean;
   wicketType: string | null;
+  bowlerWicket: boolean;
+  bowlerRuns: number;
   commentary: string | null;
   createdAt: number;
   scoreboard: Scoreboard;

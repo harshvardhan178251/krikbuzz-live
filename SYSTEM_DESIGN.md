@@ -111,6 +111,24 @@ This is a deliberate CQRS-ish split: the write model is the ball/outbox tables; 
 | 13 | Progressive load testing | `npm run loadtest` ramps `STAGES=50,100,200` and reports p50/p95/p99, wall time, throughput and server heap/RSS from `/api/stats`. |
 | 14 | Restart recovery | Persistent seq/innings state, startup restoration log, watchdog on stalled ticks, `/api/stats` simulator health, Docker healthcheck + `restart: unless-stopped`. |
 
+## 7c. Judge-review fixes (P0/P1)
+
+| Priority | Issue | Resolution |
+|---|---|---|
+| P0 | Never-ending innings / no match result | `src/cricket.ts` + `simulatorTick()`: 10-wicket and over-limit endings, persisted `break_until`, innings break, `target`, win/loss/**Match tied**, result hold, then a new `cycle` with monotonic `seq` and cycle-scoped stats |
+| P0 | Prediction submission race | `insertPredictionAtomic()` does window validation + duplicate check + insert in **one transaction**; DB unique constraint backstop |
+| P0 | Replay pagination ordering | Server delivers the **complete** replay (fast paths only when contiguous to `latestSeq`, else SQL paged to exhaustion) before `replay_complete` and before flushing buffered live events; client no longer paginates after `replay_complete` |
+| P0 | PostgreSQL sequence allocation | `UPDATE matches SET ball_counter = ball_counter + 1 ... RETURNING ball_counter` inside the transaction, with retry on unique/deadlock/serialization conflicts |
+| P0 | Mock AI in deployment | `llmMode()` in `/api/config` distinguishes `live` vs `mock`; real provider setup documented in `docs/AI_SETUP.md`; mock retained only as fallback |
+| P1 | Cache treated as durable | SQL is the source of truth; Stream/cache are validated for contiguity and gaps are filled from SQL |
+| P1 | Zero-legal-ball run rate | Explicit `legal > 0` guard returns `'0.00'` |
+| P1 | Inconsistent snapshot | `getSnapshot()` pins all reads to an `asOfSeq` watermark returned in both HTTP and WS snapshots |
+| P1 | Moderation provider outage | Both `rules-fallback` (flag & allow) and `strict` (503) modes implemented and covered by `cricket.test.mjs` |
+| P1 | Unprotected Ask endpoint | Per-user/IP `AI_ASK_RATE_LIMIT` (default 20/min) plus POST-per-IP cap |
+| P1 | Cricket scoring correctness | `classifyDelivery()` handles wide, no-ball, bye, leg-bye, penalty, overthrow, run-out on no-ball, retired out; separate team vs bowler wickets and bowler runs; 12 dedicated cricket tests |
+| Risk | Judge admin access | `ADMIN_BOOTSTRAP_TOKEN` + `POST /api/auth/admin-bootstrap` gives controlled admin credentials; no public admin signup |
+| Risk | Performance claims | `npm run benchmark` writes environment-labelled local or hosted evidence; 100k-fan figure explicitly marked as an architectural target |
+
 ## 8. Next order of magnitude
 
 At ~1M concurrent fans: shard the pub/sub bus by `matchId` across regional clusters, replace SQLite with Postgres + read replicas, move replay to a Redis stream per match with a bounded retention window, push commentary through a durable external queue (Kafka/SQS), and terminate WebSocket connections at the edge so ball frames travel the shortest path to fans.

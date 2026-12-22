@@ -19,6 +19,12 @@ services:
       ADMIN_SEED_ENABLED: ${ADMIN_SEED_ENABLED:-false}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@krikbuzz.local}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      # Set a secret token to let judges bootstrap one admin via
+      # POST /api/auth/admin-bootstrap {bootstrapToken}. No public admin signup.
+      ADMIN_BOOTSTRAP_TOKEN: ${ADMIN_BOOTSTRAP_TOKEN:-}
+      AI_ASK_RATE_LIMIT: ${AI_ASK_RATE_LIMIT:-20}
+      INNINGS_BREAK_MS: ${INNINGS_BREAK_MS:-5000}
+      MATCH_END_HOLD_MS: ${MATCH_END_HOLD_MS:-10000}
       CORS_ORIGIN: ${CORS_ORIGIN:-}
       REDIS_URL: redis://redis:6379
       SIM_INTERVAL_MS: ${SIM_INTERVAL_MS:-2800}

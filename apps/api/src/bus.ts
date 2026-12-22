@@ -110,7 +110,7 @@ class Bus {
   }
 
   /** Durable replay from Redis Streams when enabled; null when unavailable. */
-  async readBallStream(matchId: string, since: number, count = 2000): Promise<BallMessage[] | null> {
+  async readBallStream(matchId: string, since: number, count = 10_000): Promise<BallMessage[] | null> {
     if (!this.redis || !this.connected) return null;
     try {
       const rows = await this.redis.xrange(this.stream(matchId), `(${streamId(since)}`, '+', 'COUNT', count);

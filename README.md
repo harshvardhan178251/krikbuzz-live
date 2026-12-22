@@ -17,9 +17,10 @@ npm start
 Open **http://localhost:3000**. The demo starts bowling within a few seconds (one ball every ~2.8 s, looping forever).
 
 ```bash
-npm test          # 23 unit + contract tests
+npm test          # 35 unit, contract and cricket-edge-case tests
 npm run build     # TypeScript compile -> apps/api/dist
-npm run loadtest  # progressive 50/100/200-client fan-out + p95/p99 (server must be running)
+npm run loadtest  # progressive 50/100/200-client fan-out + p50/p95/p99 (server must be running)
+npm run benchmark # loadtest + reproducible performance report with environment metadata
 ```
 
 **Dev accounts** (dev only — admin seeding is disabled by default in production):
@@ -31,7 +32,7 @@ npm run loadtest  # progressive 50/100/200-client fan-out + p95/p99 (server must
 
 Copy `.env.example` to `.env` to customise the port, JWT secret, LLM provider, DB driver, moderation failure policy, or enable Redis.
 
-**Further docs:** `DEPLOYMENT.md` (Docker, Postgres, TLS proxy, backups, env reference) · `SYSTEM_DESIGN.md` (16 design concepts with drawbacks and mitigations, the 14-point hardening checklist, 100k-fan capacity model, failure matrix).
+**Further docs:** `DEPLOYMENT.md` (Docker, Postgres, TLS proxy, backups, env reference) · `SYSTEM_DESIGN.md` (design concepts, drawbacks and mitigations, capacity model, failure matrix) · `docs/AI_SETUP.md` (real LLM provider + judge admin bootstrap) · `docs/PERFORMANCE_REPORT.md` (generated benchmark evidence).
 
 ---
 
@@ -76,10 +77,11 @@ All responses are JSON. Protected routes use `Authorization: Bearer <token>`; th
 | GET | `/api/health` | — | `{ "status": "ok" }` |
 | POST | `/api/auth/signup` | — | `{email,password,name}` → `{token,user}` (role always `fan`) |
 | POST | `/api/auth/login` | — | `{email,password}` → `{token,user}` |
+| POST | `/api/auth/admin-bootstrap` | `ADMIN_BOOTSTRAP_TOKEN` | controlled one-time judge/admin account creation (404 when unset) |
 | GET | `/api/auth/me` | fan/admin | current user |
 | GET | `/api/matches` | — | all matches with live scoreboards |
 | GET | `/api/matches/:id` | — | one match |
-| GET | `/api/matches/:id/snapshot` | — | match, leaderboard, prediction window and recent balls in one call |
+| GET | `/api/matches/:id/snapshot` | — | consistent match, leaderboard, prediction window and recent balls pinned to `asOfSeq` |
 | GET | `/api/matches/:id/balls?since=<seq>&limit=<n>` | — | every ball **after** `seq`, ascending (paginated, max 2000) |
 | GET | `/api/matches/:id/scoreboard` | — | runs, wickets, overs, run rate |
 | GET | `/api/matches/:id/predictions` | — | open over, lock state, my pick, completed overs |
@@ -101,10 +103,11 @@ All responses are JSON. Protected routes use `Authorization: Bearer <token>`; th
 {"type":"ball","seq":17,...,"scoreboard":{...}}       // every delivery, increasing seq
 {"type":"commentary","seq":17,"text":"FOUR! ..."}      // async, never blocks the ball
 {"type":"replay_complete","since":12,"count":4,"lastSeq":16,"caughtUp":true}
-{"type":"snapshot","match":{...},"leaderboard":[...],"you":{...}}
+{"type":"snapshot","asOfSeq":16,"match":{...},"leaderboard":[...],"you":{...}}
 {"type":"chat", ...}  {"type":"leaderboard"}  {"type":"over_complete",...}
 {"type":"prediction",...} {"type":"wicket",...}
-{"type":"innings_end",...} {"type":"innings_start",...} {"type":"innings_summary",...}
+{"type":"innings_end",...} {"type":"innings_break",...} {"type":"innings_start",...}
+{"type":"match_end",...} {"type":"new_cycle",...} {"type":"innings_summary",...}
 ```
 
 ---
@@ -116,17 +119,23 @@ All responses are JSON. Protected routes use `Authorization: Bearer <token>`; th
 The client persists `lastSeq` in `localStorage`. On reconnect it opens `/ws?matchId=demo&since=<lastSeq>`. The server:
 
 1. **Subscribes to the bus first** — the socket is registered *before* any replay read; live balls arriving during replay go into a per-socket buffer.
-2. **Replays** in order from the first available durable source: **Redis Stream** (capped, AOF-persisted) → **in-memory 5000-ball cache** → **paginated SQL** (`WHERE seq > since ORDER BY seq ASC LIMIT 2000`).
-3. Sends **`replay_complete`** as the boundary marker; if the batch hit its cap, the client fetches further pages via `/balls?since=&limit=`.
-4. **Flushes the buffer** in seq order, skipping any seq already replayed. The client dedups too, so at-least-once delivery is harmless.
+2. **Replays the complete range** in order. Redis Streams (capped, AOF-persisted) and the in-memory 5000-ball cache are fast paths used *only* when they cover the entire contiguous range from `since+1` to `latestSeq`; otherwise **SQL delivers every page until exhausted** (no 2000-ball truncation).
+3. Sends **`replay_complete`** only after the full history, followed by a consistent **`snapshot`** pinned to `asOfSeq`.
+4. **Flushes the buffered live events** in seq order, skipping any seq already replayed. Live events can never overtake older replay pages. The client dedups too, so at-least-once delivery is harmless.
 
 Balls carry `runs_after / wickets_after / legal_after` written in the same transaction as the insert, so every replayed ball renders the exact historical scoreboard.
 
 **Transactional outbox:** the ball event is inserted in the same transaction as the ball, flushed immediately, and retried every second by a safety-net timer. A crash between commit and publish cannot lose a notification.
 
-### 2. Correct scorecard
+### 2. Correct cricket scoring and match lifecycle
 
-`runs = SUM(runs)`, `wickets = COUNT(is_wicket)`, `legal_balls = COUNT(is_legal)`, `overs = floor(legal/6) + "." + legal%6`, `run rate = runs / (legal/6)`. Wides and no-balls add runs but **do not** consume a legal ball. `runs`, `batter_runs`, `extra_runs`, `extra_type`, `is_legal`, `is_wicket` and `wicket_type` are stored separately. Sequence numbers come from `matches.ball_counter` inside the same transaction as the ball insert (`BEGIN IMMEDIATE` on SQLite, `BEGIN` on Postgres), with `UNIQUE(match_id, seq)` as the backstop.
+`runs = SUM(runs)`, `wickets = COUNT(is_wicket)`, `legal_balls = COUNT(is_legal)`, `overs = floor(legal/6) + "." + legal%6`, `run rate = runs / (legal/6)` — returning `0.00` until at least one legal ball exists (no divide-by-zero).
+
+`src/cricket.ts` encodes the rules: wides/no-balls add runs without consuming a legal ball; byes and leg-byes are legal extras not charged to the bowler; penalty runs are not a delivery; overthrows credit the batter with the boundary while charging only those runs to the bowler; a run-out on a no-ball is a **team** wicket but **not** a bowler wicket; run-outs, retired outs and obstructing the field never count in bowler figures. Team wickets (`is_wicket`) and bowler-credited wickets (`bowler_wicket`) plus `bowler_runs` are stored on every ball.
+
+Sequence numbers are allocated with an atomic `UPDATE matches SET ball_counter = ball_counter + 1 ... RETURNING ball_counter` inside the same transaction as the ball + outbox insert, with `UNIQUE(match_id, seq)` and retry on transient conflicts — safe for concurrent PostgreSQL writers.
+
+**Lifecycle:** innings 1 ends at 10 wickets or the over limit (`INNINGS_BALLS`); the target is set and an innings break begins (`break_until` persisted, so restarts resume cleanly). Innings 2 ends on reaching the target, 10 wickets, or the over limit, producing a win, loss or **Match tied** result. After `MATCH_END_HOLD_MS`, a new demo cycle starts (incrementing `cycle`) while `seq` stays monotonic; all stats are cycle-scoped so replay and leaderboards remain consistent.
 
 ### 3. Stopping the AI from inventing stats
 
@@ -141,11 +150,13 @@ Commentary is generated from a single ball object only and passes the same guard
 
 ### 4. Predictions
 
-`src/prediction.ts` is pure and unit-tested: with `L` legal balls, `activeOver = floor(L/6) + 1`; **the first delivery of an over (including a wide or no-ball) locks it**, so `openOver = activeOver + 1` once `deliveriesInActiveOver > 0`, otherwise `activeOver`. `UNIQUE(match,user,innings,over)` enforces one pick per fan per over; 409 is returned for duplicates or locked overs. On the sixth legal ball, **all** runs in the over (including extras) are summed and picks are scored **10** (exact), **3** (adjacent bucket), **0** (otherwise). A `settlements` primary key `(match_id, innings, over)` makes scoring idempotent under retries or concurrent processes. The leaderboard is a SQL `SUM(points)` pushed to clients after settlement.
+`src/prediction.ts` is pure and unit-tested: with `L` legal balls, `activeOver = floor(L/6) + 1`; **the first delivery of an over (including a wide or no-ball) locks it**, so `openOver = activeOver + 1` once `deliveriesInActiveOver > 0`, otherwise `activeOver`. `insertPredictionAtomic()` performs the window check, duplicate check and insert inside **one database transaction**, so a prediction cannot race with the first delivery of the over; a `UNIQUE(match,cycle,user,innings,over)` constraint is the final backstop and 409 is returned for duplicates or locked overs. On the sixth legal ball, **all** runs in the over (including extras) are summed and picks are scored **10** (exact), **3** (adjacent bucket), **0** (otherwise). A `settlements` primary key `(match_id, innings, over)` makes scoring idempotent under retries or concurrent processes. The leaderboard is a SQL `SUM(points)` pushed to clients after settlement.
 
 ### 5. Chat
 
-Bearer auth, Redis sliding-window rate limit of 5 messages per 10 s per user+match (429 on excess), and **hybrid moderation**: deterministic rules always run first, then the AI classifier; abuse returns **422** and is never stored or broadcast. `MODERATION_FAILURE_POLICY=rules-fallback` flags and allows rule-clean messages when the AI is down; `strict` fails closed with 503.
+Bearer auth, Redis sliding-window rate limit of 5 messages per 10 s per user+match (429 on excess), and **hybrid moderation**: deterministic rules always run first, then the AI classifier; abuse returns **422** and is never stored or broadcast. Both failure modes are tested: `MODERATION_FAILURE_POLICY=rules-fallback` flags and allows rule-clean messages when the AI is down; `strict` fails closed with 503.
+
+"Ask the match" has its own per-user/IP quota (`AI_ASK_RATE_LIMIT`, default 20/min, 429 on excess) to protect against LLM cost spikes.
 
 ### 6. AI commentary and summaries off the hot path
 
@@ -179,12 +190,13 @@ Production deployment (Docker + Postgres + Redis + TLS) is in `DEPLOYMENT.md`.
 
 ## Tests and performance
 
-`npm test` runs **23 tests** with Node's built-in test runner:
+`npm test` runs **35 tests** with Node's built-in test runner:
 
-- **Unit:** bucket boundaries, 10/3/0 scoring, first-delivery prediction locking, legal-ball overs and run rate, numeric guardrail, player–stat association guard, rule-based moderation, commentary grounding, chat rate limiter.
+- **Unit:** bucket boundaries, 10/3/0 scoring, first-delivery prediction locking, legal-ball overs and run rate, zero-legal-ball run rate, numeric guardrail, player–stat association guard, rule-based moderation, commentary grounding, chat rate limiter.
 - **Contract:** health, signup/login/roles, admin-only simulate, sequenced balls and `since` replay, WebSocket replay order + live delivery, **50 clients receive one ball in <1 s**, prediction lock (including a wide), duplicate prevention and exact scoring, idempotent settlement, snapshot/pagination, outbox drained, chat 429/422/realtime, grounded Ask + refusal, static PWA served.
+- **Cricket edge cases (`cricket.test.mjs`):** first-ball wide and no-ball, 6 legal + 2 wides, run out on a no-ball, boundary + overthrow, byes/leg-byes/penalty/retired-out, team vs bowler wickets, 10-wicket and over-limit innings endings, innings break/target/win/tie/new cycle, concurrent prediction submissions and prediction-vs-delivery race, **>2000-ball replay ordering**, AI provider outage fallback, both moderation failure policies, Ask quota.
 
-`npm run loadtest` ramps progressive stages (`STAGES=50,100,200`) and reports p50/p95/p99 delivery latency, throughput and server memory. Measured on this machine: **p99 9 / 7 / 7 ms**, 0 slow clients closed, RSS 76 → 108 MiB.
+`npm run loadtest` ramps progressive stages (`STAGES=50,100,200`) and reports p50/p95/p99 delivery latency, throughput and server memory. Local loopback measurements: **p99 9 / 7 / 7 ms**, 0 slow clients closed, RSS 76 → 108 MiB. `npm run benchmark` writes `docs/PERFORMANCE_REPORT.md` with OS/Node/network metadata; run it with `BASE_URL=https://<your-host>` against the deployed link before judging. **The 100,000-fan figure is an architectural capacity target, not a measured benchmark.**
 
 ---
 
@@ -197,9 +209,15 @@ The client stores its last `seq` and reconnects with `?since=<seq>`. The server 
 The model only receives SQL-derived facts for one innings, plus a strict "use only these facts / refuse otherwise" prompt. A numeric post-check rejects any number not in the facts, and a clause-level association check verifies that a number attributed to a player actually belongs to that player's metrics. Commentary is restricted to one ball's fields and runs in a worker so it cannot delay the live feed.
 
 **Q: What breaks first at 100,000 fans?**
-Per-process connection/FD/memory limits (~10k–50k sockets per Node instance, ~5 GB of socket state at 100k), before the database or the LLM. Then outbound bandwidth for fan-out, then reconnect storms and LLM rate limits. Every mitigation is already implemented here: multiple stateless instances behind a load balancer with Redis pub/sub + Streams, replay cache and `/snapshot`, bounded queues with slow-client dropping, randomized client backoff, idempotent settlements, leader leases with fencing, and a deterministic AI fallback. Postgres handles the production write load. See `SYSTEM_DESIGN.md` for the full capacity model.
+Per-process connection/FD/memory limits (~10k–50k sockets per Node instance, ~5 GB of socket state at 100k), before the database or the LLM. Then outbound bandwidth for fan-out, then reconnect storms and LLM rate limits. That is a **capacity model**, not a measured 100k-fan run. Every mitigation is implemented here: multiple stateless instances behind a load balancer with Redis pub/sub + Streams, replay cache and `/snapshot`, bounded queues with slow-client dropping, randomized client backoff, idempotent settlements, leader leases with fencing, and a deterministic AI fallback. Postgres handles the production write load. See `SYSTEM_DESIGN.md` for the model and `docs/PERFORMANCE_REPORT.md` for measured evidence.
 
 ---
+
+## Before judging
+
+1. **Real AI:** set `LLM_PROVIDER=openai-compatible`, `LLM_KEY` and `LLM_BASE_URL` (see `docs/AI_SETUP.md`), then confirm `/api/config` reports `"llmMode": "live"`. Without a key the grounded mock is used and reported as `"mock"`.
+2. **Admin access for judges:** set `ADMIN_BOOTSTRAP_TOKEN=<secret>` on the host and call `POST /api/auth/admin-bootstrap` once to issue a controlled admin token. There is no public admin registration endpoint.
+3. **Hosted performance evidence:** run `BASE_URL=https://<your-host> npm run benchmark` and include the generated `docs/PERFORMANCE_REPORT.md`.
 
 ## Bonus features
 

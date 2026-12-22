@@ -4,9 +4,10 @@ import { enqueueCommentary, enqueueInningsSummary } from './jobs.js';
 import {
   getMatch, insertBall, settleOver, getOverRunTotal, getInningsStats,
   getLegalInOver, buildFacts, saveInningsSummary, getInningsSummary,
-  setCurrentInnings, getLatestBall, type BallInput,
+  updateMatch, getLatestBall, type BallInput,
 } from './db.js';
 import { bucketForRuns } from './scorecard.js';
+import { classifyDelivery, inningsTeams, matchResult, type DeliverySpec, type ExtraType, type WicketType } from './cricket.js';
 import type { BallMessage } from './contracts.js';
 
 const INDIA_BATTERS = ['Rohit Sharma', 'Shubman Gill', 'Virat Kohli', 'Shreyas Iyer', 'KL Rahul', 'Hardik Pandya'];
@@ -18,104 +19,137 @@ const LEASE_KEY = 'krikbuzz:sim-leader';
 const EPOCH_KEY = 'krikbuzz:sim-epoch';
 const LEASE_MS = 8000;
 
-type Forced = { runs?: number; wicket?: boolean; extra?: 'wide' | 'noball' };
-
-type Outcome = {
-  runs: number;
-  batterRuns: number;
-  extraRuns: number;
-  extraType: string | null;
-  isLegal: boolean;
-  isWicket: boolean;
-  wicketType: string | null;
+export type ForcedBall = {
+  runs?: number;
+  batterRuns?: number;
+  wicket?: boolean;
+  wicketType?: WicketType;
+  extra?: ExtraType;
 };
 
-function chooseOutcome(force?: Forced): Outcome {
-  if (force) {
-    const runs = force.runs ?? 0;
-    const extraType = force.extra ?? null;
-    const isLegal = !extraType;
-    return {
-      runs,
-      batterRuns: extraType ? 0 : runs,
-      extraRuns: extraType ? Math.max(1, runs) : 0,
-      extraType,
-      isLegal,
-      isWicket: !!force.wicket && isLegal,
-      wicketType: force.wicket && isLegal ? 'caught' : null,
-    };
-  }
+function randomOutcome(): DeliverySpec {
   const r = Math.random();
-  if (r < 0.02) return { runs: 1, batterRuns: 0, extraRuns: 1, extraType: 'wide', isLegal: false, isWicket: false, wicketType: null };
-  if (r < 0.03) return { runs: 1, batterRuns: 0, extraRuns: 1, extraType: 'noball', isLegal: false, isWicket: false, wicketType: null };
-  if (r < 0.065) {
-    const types = ['caught', 'bowled', 'lbw', 'run out', 'stumped'];
-    return { runs: 0, batterRuns: 0, extraRuns: 0, extraType: null, isLegal: true, isWicket: true, wicketType: types[Math.floor(Math.random() * types.length)] };
+  if (r < 0.02) return { runs: 1, extraType: 'wide' };
+  if (r < 0.03) return { runs: 1, batterRuns: 0, extraType: 'noball' };
+  if (r < 0.04) return { runs: 2, extraType: 'bye' };
+  if (r < 0.045) return { runs: 1, extraType: 'legbye' };
+  if (r < 0.055) return { runs: 5, extraType: 'penalty' }; // not a delivery
+  if (r < 0.06) return { runs: 6, batterRuns: 4, extraType: 'overthrow' }; // boundary + 2 overthrows
+  if (r < 0.09) {
+    const types: WicketType[] = ['caught', 'bowled', 'lbw', 'run out', 'stumped', 'retired out'];
+    return { runs: 0, wicket: true, wicketType: types[Math.floor(Math.random() * types.length)] };
   }
-  const runs = r < 0.22 ? 4 : r < 0.29 ? 6 : r < 0.37 ? 2 : r < 0.41 ? 3 : r < 0.66 ? 1 : 0;
-  return { runs, batterRuns: runs, extraRuns: 0, extraType: null, isLegal: true, isWicket: false, wicketType: null };
+  if (r < 0.12) return { runs: 1, batterRuns: 0, extraType: 'noball', wicket: true, wicketType: 'run out' };
+  if (r < 0.25) return { runs: 4 };
+  if (r < 0.32) return { runs: 6 };
+  if (r < 0.40) return { runs: 2 };
+  if (r < 0.44) return { runs: 3 };
+  if (r < 0.68) return { runs: 1 };
+  return { runs: 0 };
 }
 
 let lastBallAt = Date.now();
 let lastBallSeq = 0;
 let lastBallError = '';
 
-/** Bowl one ball, fan it out through the outbox, and settle innings/overs. */
-export async function recordBall(matchId = DEMO_MATCH_ID, force?: Forced): Promise<BallMessage> {
+function inningsSummaryLine(facts: NonNullable<Awaited<ReturnType<typeof buildFacts>>>) {
+  return [
+    `${facts.score.runs}/${facts.score.wickets} in ${facts.score.overs} overs`,
+    facts.topScorers[0] ? `${facts.topScorers[0].batter} top-scored with ${facts.topScorers[0].runs} runs` : 'No batter scored',
+    facts.bowlers[0] ? `${facts.bowlers[0].bowler} took ${facts.bowlers[0].wickets} wickets` : 'No wickets fell',
+  ].join(' | ');
+}
+
+/** Bowl one ball, fan it out via the outbox, and settle overs / innings / match. */
+export async function recordBall(matchId = DEMO_MATCH_ID, force?: ForcedBall): Promise<BallMessage> {
   const match = await getMatch(matchId);
   if (!match) throw Object.assign(new Error('Match not found'), { statusCode: 404 });
+  if (match.status !== 'live') {
+    throw Object.assign(new Error(`Match is ${match.status}; wait for the next cycle`), { statusCode: 409 });
+  }
 
-  const innings = Number(match.current_innings) || 1;
-  const stats = await getInningsStats(matchId, innings);
+  const cycle = Number(match.cycle);
+  const innings = Number(match.current_innings);
+  const stats = await getInningsStats(matchId, cycle, innings);
   const over = Math.floor(stats.legal / 6) + 1;
-  const ballInOver = (await getLegalInOver(matchId, innings, over)) + 1;
+  const ballInOver = (await getLegalInOver(matchId, cycle, innings, over)) + 1;
 
+  const { batting, bowling } = inningsTeams(match.team_a, match.team_b, innings);
   const batters = innings % 2 === 1 ? INDIA_BATTERS : AUS_BATTERS;
   const bowlers = innings % 2 === 1 ? AUS_BOWLERS : INDIA_BOWLERS;
   const batter = batters[(stats.legal + ballInOver) % batters.length];
   const bowler = bowlers[(over - 1) % bowlers.length];
-  const outcome = chooseOutcome(force);
+  const spec: DeliverySpec = force
+    ? {
+        runs: force.runs ?? 0,
+        batterRuns: force.batterRuns,
+        extraType: force.extra,
+        wicket: force.wicket,
+        wicketType: force.wicketType,
+      }
+    : randomOutcome();
+  const classified = classifyDelivery(spec);
 
-  const input: BallInput = { innings, over, ballInOver, batter, bowler, ...outcome };
+  const input: BallInput = {
+    cycle, innings, over, ballInOver, batter, bowler, ...classified,
+  };
   const ball = await insertBall(matchId, input);
   lastBallAt = Date.now();
   lastBallSeq = ball.seq;
   lastBallError = '';
 
-  // Commentary is generated off the hot path by the bounded AI work queue.
   enqueueCommentary(matchId, ball);
-
   if (ball.isWicket) {
-    bus.publish(matchId, 'wicket', { seq: ball.seq, batter: ball.batter, bowler: ball.bowler });
+    bus.publish(matchId, 'wicket', { seq: ball.seq, batter: ball.batter, bowler: ball.bowler,
+      wicketType: ball.wicketType, bowlerWicket: input.bowlerWicket });
   }
 
-  const legalInOverNow = await getLegalInOver(matchId, innings, over);
+  // Over settlement: legal balls complete an over; all runs in that over count.
+  const legalInOverNow = await getLegalInOver(matchId, cycle, innings, over);
   if (ball.isLegal && legalInOverNow >= 6) {
-    const actualRuns = await getOverRunTotal(matchId, innings, over);
-    const settled = await settleOver(matchId, innings, over, actualRuns);
-    if (settled) {
+    const actualRuns = await getOverRunTotal(matchId, cycle, innings, over);
+    if (await settleOver(matchId, cycle, innings, over, actualRuns)) {
       bus.publish(matchId, 'over_complete', { innings, over, actualRuns, bucket: bucketForRuns(actualRuns) });
       bus.publish(matchId, 'leaderboard', {});
     }
   }
 
-  const updated = await getInningsStats(matchId, innings);
-  const inningsComplete = updated.legal >= config.inningsBalls || updated.wickets >= 10;
-  // Persisted marker prevents repeated innings_end events after rollover.
-  if (inningsComplete && !(await getInningsSummary(matchId, innings))) {
-    const facts = await buildFacts(matchId, innings);
-    if (facts) {
-      const summary = [
-        `${facts.score.runs}/${facts.score.wickets} in ${facts.score.overs} overs`,
-        facts.topScorers[0] ? `${facts.topScorers[0].batter} top-scored with ${facts.topScorers[0].runs} runs` : 'No batter scored',
-        facts.bowlers[0] ? `${facts.bowlers[0].bowler} took ${facts.bowlers[0].wickets} wickets` : 'No wickets fell',
-      ].join(' | ');
-      await saveInningsSummary(matchId, innings, summary);
-      bus.publish(matchId, 'innings_end', { innings, summary, score: facts.score });
-      enqueueInningsSummary(matchId, innings, facts);
-      await setCurrentInnings(matchId, innings + 1);
-      bus.publish(matchId, 'innings_start', { innings: innings + 1 });
+  const updated = await getInningsStats(matchId, cycle, innings);
+  const facts = await buildFacts(matchId, innings, cycle);
+  const overLimit = config.inningsBalls;
+  const target = match.target === null || match.target === undefined ? null : Number(match.target);
+
+  if (innings === 1 && (updated.legal >= overLimit || updated.wickets >= 10)) {
+    if (facts && !(await getInningsSummary(matchId, 1, cycle))) {
+      const summary = inningsSummaryLine(facts);
+      await saveInningsSummary(matchId, cycle, 1, summary);
+      bus.publish(matchId, 'innings_end', { innings: 1, summary, score: facts.score });
+      enqueueInningsSummary(matchId, 1, facts);
     }
+    await updateMatch(matchId, {
+      status: 'innings_break',
+      target: updated.runs + 1,
+      first_innings_runs: updated.runs,
+      first_innings_wickets: updated.wickets,
+      first_innings_legal: updated.legal,
+      break_until: Date.now() + config.inningsBreakMs,
+    });
+    bus.publish(matchId, 'innings_break', {
+      innings: 1, target: updated.runs + 1, runs: updated.runs, wickets: updated.wickets,
+      batting, bowling,
+    });
+  } else if (innings === 2 && (
+    (target !== null && updated.runs >= target) || updated.wickets >= 10 || updated.legal >= overLimit
+  )) {
+    const result = matchResult(2, target, updated.runs, updated.wickets, match.team_a, match.team_b, overLimit, updated.legal);
+    if (facts && !(await getInningsSummary(matchId, 2, cycle))) {
+      const summary = inningsSummaryLine(facts);
+      await saveInningsSummary(matchId, cycle, 2, summary);
+      bus.publish(matchId, 'innings_end', { innings: 2, summary, score: facts.score });
+      enqueueInningsSummary(matchId, 2, facts);
+    }
+    await updateMatch(matchId, { status: 'complete', result, break_until: Date.now() + config.matchEndHoldMs });
+    bus.publish(matchId, 'match_end', { cycle, result, target, runs: updated.runs, wickets: updated.wickets });
   }
 
   return ball;
@@ -140,7 +174,7 @@ return 0
 `;
 
 async function acquireOrRenewLease(): Promise<boolean> {
-  if (!leaderRedis) return true; // single-node mode
+  if (!leaderRedis) return true;
   const token = leaseToken ?? `${bus.instanceId}:${await leaderRedis.incr(EPOCH_KEY)}`;
   const result = await leaderRedis.eval(RENEW_LUA, 1, LEASE_KEY, token, String(LEASE_MS));
   if (!result) {
@@ -152,6 +186,35 @@ async function acquireOrRenewLease(): Promise<boolean> {
   leaseToken = token;
   isLeader = true;
   return true;
+}
+
+/** Automatic tick: handles innings break, match result hold and next demo cycle. */
+export async function simulatorTick(matchId = DEMO_MATCH_ID): Promise<void> {
+  const match = await getMatch(matchId);
+  if (!match) return;
+  const now = Date.now();
+  if (match.status === 'innings_break' && Number(match.break_until ?? 0) <= now) {
+    await updateMatch(matchId, { status: 'live', current_innings: 2, break_until: null });
+    bus.publish(matchId, 'innings_start', {
+      innings: 2, target: Number(match.target),
+      chasing: inningsTeams(match.team_a, match.team_b, 2).batting,
+    });
+    lastBallAt = now;
+    return;
+  }
+  if (match.status === 'complete' && Number(match.break_until ?? 0) <= now) {
+    const cycle = Number(match.cycle) + 1;
+    await updateMatch(matchId, {
+      cycle, status: 'live', current_innings: 1, target: null, result: null,
+      first_innings_runs: null, first_innings_wickets: null, first_innings_legal: null, break_until: null,
+    });
+    bus.publish(matchId, 'new_cycle', { cycle, matchId });
+    lastBallAt = now;
+    return;
+  }
+  if (match.status === 'live') {
+    await recordBall(matchId);
+  }
 }
 
 export function getSimulatorHealth() {
@@ -171,8 +234,7 @@ export function getSimulatorHealth() {
 }
 
 export async function startSimulator() {
-  if (!config.simulatorEnabled) return;
-  if (timer) return;
+  if (!config.simulatorEnabled || timer) return;
   if (config.redisUrl) {
     try {
       const mod: any = await import('ioredis');
@@ -187,20 +249,17 @@ export async function startSimulator() {
       leaderRedis = null;
     }
   }
-
   await acquireOrRenewLease();
   const restored = await getLatestBall(DEMO_MATCH_ID);
-  console.log(`[sim] persistent state restored at seq ${restored?.seq ?? 0}`);
+  const match = await getMatch(DEMO_MATCH_ID);
+  console.log(`[sim] persistent state restored: cycle ${match?.cycle ?? 1}, seq ${restored?.seq ?? 0}, status ${match?.status ?? 'live'}`);
 
   timer = setInterval(async () => {
     try {
       if (Date.now() - lastBallAt > config.simIntervalMs * 4) {
         console.warn('[sim] watchdog: no ball recently, re-acquiring lease and recovering');
       }
-      const leaseOk = await acquireOrRenewLease();
-      // Fencing check: only the current lease holder may bowl. If the lease
-      // was lost (crash / expired lock / split brain), another instance takes over.
-      if (!leaseOk) return;
+      if (!(await acquireOrRenewLease())) return;
       const current = leaderRedis ? await leaderRedis.get(LEASE_KEY) : leaseToken;
       if (leaderRedis && current !== leaseToken) {
         fencingRejections++;
@@ -208,11 +267,10 @@ export async function startSimulator() {
         leaseToken = null;
         return;
       }
-      await recordBall(DEMO_MATCH_ID);
+      await simulatorTick(DEMO_MATCH_ID);
     } catch (err) {
       lastBallError = (err as Error).message;
       console.warn('[sim] tick failed:', lastBallError);
-      // Watchdog: on a stalled ball, re-acquire the lease on the next tick.
       if (leaderRedis) { isLeader = false; leaseToken = null; }
     }
   }, config.simIntervalMs);
@@ -224,7 +282,6 @@ export function stopSimulator() {
   if (timer) clearInterval(timer);
   timer = null;
   if (leaseToken && leaderRedis) {
-    // Only release if we still own it (atomic compare-and-delete).
     void leaderRedis.eval(
       "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0",
       1, LEASE_KEY, leaseToken
@@ -236,8 +293,12 @@ export function stopSimulator() {
   isLeader = true;
 }
 
-/** Used by the watchdog/health check to verify state restoration after restart. */
 export async function simulatorState() {
+  const match = await getMatch(DEMO_MATCH_ID);
   const latest = await getLatestBall(DEMO_MATCH_ID);
-  return { latestSeq: latest?.seq ?? 0, ...getSimulatorHealth() };
+  return {
+    latestSeq: latest?.seq ?? 0, cycle: Number(match?.cycle ?? 1),
+    status: match?.status ?? 'live', target: match?.target ?? null, result: match?.result ?? null,
+    ...getSimulatorHealth(),
+  };
 }

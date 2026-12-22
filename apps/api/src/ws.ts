@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { bus, type Envelope } from './bus.js';
 import { userFromToken, tokenFromAnywhere } from './auth.js';
-import { getMatch, matchSummary, getBallsSince, getLatestBall, getLeaderboard } from './db.js';
+import { getMatch, matchSummary, getBallsAfter, getLatestBall, getLeaderboard } from './db.js';
 import { DEMO_MATCH_ID } from './config.js';
 import type { BallMessage } from './contracts.js';
 
@@ -101,13 +101,18 @@ export async function registerWebSocket(app: FastifyInstance) {
     }
 
     try {
-      // Replay order: durable Redis Stream -> in-memory cache -> SQL (paginated).
-      let missed: BallMessage[] | null = await bus.readBallStream(matchId, baseline);
-      if (!missed) {
-        missed = bus.cacheCovers(matchId, baseline)
-          ? bus.cachedBallsSince(matchId, baseline)
-          : await getBallsSince(matchId, baseline, 2000);
-      }
+      // Fast paths (Stream / cache) are used ONLY when they cover the FULL
+      // contiguous range from baseline+1 to latestSeq. SQL is the source of
+      // truth and fills any gap — including after a process restart or a
+      // capped Stream. Replay is never truncated at 2000 balls, so buffered
+      // live events are released only after the complete history is delivered.
+      const covers = (list: BallMessage[] | null | undefined) =>
+        !!list && list.length > 0 && Number(list[0].seq) === baseline + 1 &&
+        Number(list[list.length - 1].seq) === latestSeq;
+
+      const stream = await bus.readBallStream(matchId, baseline);
+      const cached = bus.cacheCovers(matchId, baseline) ? bus.cachedBallsSince(matchId, baseline) : null;
+      const missed = covers(stream) ? stream! : covers(cached) ? cached! : await getBallsAfter(matchId, baseline);
 
       for (const ball of missed) {
         if (ball.seq <= lastSentSeq) continue;
@@ -121,6 +126,7 @@ export async function registerWebSocket(app: FastifyInstance) {
       });
       enqueue({
         type: 'snapshot',
+        asOfSeq: latestSeq,
         match: await matchSummary((await getMatch(matchId))!),
         leaderboard: await getLeaderboard(matchId),
         you: user ? { id: user.id, name: user.name } : null,

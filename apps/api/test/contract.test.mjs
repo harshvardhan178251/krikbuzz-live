@@ -300,9 +300,9 @@ test('predictions lock on the first delivery even when it is an extra', async ()
 
 test('over settlement is idempotent', async () => {
   const { settleOver } = await import('../src/db.ts');
-  const first = await settleOver('demo', 99, 1, 7);
+  const first = await settleOver('demo', 1, 99, 1, 7);
   assert.equal(first, true);
-  const second = await settleOver('demo', 99, 1, 99);
+  const second = await settleOver('demo', 1, 99, 1, 99);
   assert.equal(second, false, 'a second settlement is a no-op');
 });
 

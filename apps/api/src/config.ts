@@ -67,9 +67,13 @@ export const config = {
   simulatorEnabled: (process.env.SIMULATOR_ENABLED ?? 'true').toLowerCase() !== 'false',
   simIntervalMs: intEnv('SIM_INTERVAL_MS', 2800),
   inningsBalls: intEnv('INNINGS_BALLS', 36),
+  inningsBreakMs: intEnv('INNINGS_BREAK_MS', 5000),
+  matchEndHoldMs: intEnv('MATCH_END_HOLD_MS', 10000),
   redisUrl: process.env.REDIS_URL || '',
   corsOrigin: process.env.CORS_ORIGIN || '',
   apiRateLimit: intEnv('API_RATE_LIMIT', 300),
+  aiAskRateLimit: intEnv('AI_ASK_RATE_LIMIT', 20),
+  adminBootstrapToken: process.env.ADMIN_BOOTSTRAP_TOKEN || '',
   logLevel: process.env.LOG_LEVEL || 'info',
   llm: {
     provider: (process.env.LLM_PROVIDER || (process.env.LLM_KEY ? 'openai-compatible' : 'mock')).toLowerCase(),

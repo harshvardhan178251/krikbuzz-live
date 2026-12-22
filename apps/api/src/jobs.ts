@@ -82,8 +82,8 @@ export function enqueueInningsSummary(matchId: string, innings: number, facts: F
     } catch {
       summary = await mock.summary(facts);
     }
-    await saveInningsSummary(matchId, innings, summary);
-    bus.publish(matchId, 'innings_summary', { innings, summary });
+    await saveInningsSummary(matchId, facts.match.cycle, innings, summary);
+    bus.publish(matchId, 'innings_summary', { innings, cycle: facts.match.cycle, summary });
   });
 }
 

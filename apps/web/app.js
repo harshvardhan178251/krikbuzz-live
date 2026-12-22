@@ -136,8 +136,6 @@
         state.caughtUp = true;
         setConnection('live', 'LIVE');
         if (msg.count > 0) toast(`Caught up — ${msg.count} missed ball${msg.count === 1 ? '' : 's'} replayed`, 'info');
-        // Replay batches are capped; fetch further pages before going quiet.
-        if (msg.count >= 2000 && msg.lastSeq > state.lastSeq) void paginatedCatchUp();
         break;
       }
       case 'snapshot': {
@@ -161,6 +159,21 @@
         break;
       case 'wicket':
         break; // handled on the ball message itself
+      case 'innings_break':
+        toast(`Innings break · Target ${msg.target}`, 'info');
+        break;
+      case 'innings_start':
+        toast(msg.target ? `Second innings · Target ${msg.target}` : 'New innings underway', 'info');
+        break;
+      case 'match_end':
+        toast(`MATCH RESULT: ${msg.result}`, 'wicket');
+        break;
+      case 'new_cycle':
+        toast(`New demo cycle ${msg.cycle} starting`, 'info');
+        state.lastSeq = -1;
+        localStorage.setItem(LS.seq, '-1');
+        state.balls = [];
+        break;
       case 'innings_end':
         toast(`Innings end · ${msg.summary}`, 'info');
         break;
@@ -180,8 +193,12 @@
     const m = state.match;
     if (!m) return;
     $('match-title').textContent = `${m.teamA} vs ${m.teamB}`;
-    $('match-sub').textContent = m.name || 'Live demo match';
-    $('match-status').textContent = `LIVE · INNINGS ${m.innings || 1}`;
+    $('match-sub').textContent = m.result
+      ? `${m.result} · Target ${m.target ?? '—'} · Next cycle soon`
+      : (m.target ? `${m.name || 'Live demo'} · Target ${m.target}` : (m.name || 'Live demo match'));
+    $('match-status').textContent = m.result
+      ? `RESULT · CYCLE ${m.cycle || 1}`
+      : `${String(m.status || 'live').toUpperCase()} · INNINGS ${m.innings || 1}`;
   }
 
   function renderScore() {
@@ -239,7 +256,9 @@
         : el('p', 'ball-commentary ball-commentary--pending', 'AI commentary loading…');
       body.appendChild(commentary);
       const overLabel = `${b.over}.${b.ballInOver}`;
-      body.appendChild(el('p', 'ball-meta', `${b.batter} → ${b.bowler} · over ${overLabel}${b.isLegal ? '' : ' · extra'}`));
+      const extraText = b.extraType ? ` · ${b.extraType}${b.extraRuns > b.batterRuns ? ` (+${b.extraRuns - b.batterRuns})` : ''}` : '';
+      const wicketText = b.isWicket ? ` · ${b.wicketType || 'wicket'}${b.bowlerWicket ? '' : ' (not bowler)'}` : '';
+      body.appendChild(el('p', 'ball-meta', `${b.batter} → ${b.bowler} · over ${overLabel}${extraText}${wicketText}`));
       li.appendChild(body);
 
       li.appendChild(el('span', 'ball-score', `${b.scoreboard.runs}/${b.scoreboard.wickets} · ${b.scoreboard.overs} ov`));
@@ -332,25 +351,6 @@
   }
 
   /* --------------------------------- loaders -------------------------------- */
-  async function paginatedCatchUp() {
-    try {
-      for (let page = 0; page < 20; page++) {
-        const res = await api(`/api/matches/${MATCH_ID}/balls?since=${state.lastSeq}&limit=2000`);
-        if (!res.balls.length) break;
-        for (const ball of res.balls) {
-          if (ball.seq <= state.lastSeq) continue;
-          state.lastSeq = ball.seq;
-          localStorage.setItem(LS.seq, String(ball.seq));
-          state.balls.push(ball);
-        }
-        if (state.balls.length > 400) state.balls.splice(0, state.balls.length - 400);
-        renderScore();
-        renderFeed();
-        if (res.balls.length < 2000) break;
-      }
-    } catch { /* live stream continues regardless */ }
-  }
-
   async function loadAll() {
     try {
       // One snapshot call replaces four round trips on initial load.

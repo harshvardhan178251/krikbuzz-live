@@ -68,6 +68,7 @@ Set `CORS_ORIGIN=https://live.example.com` when the UI is served from a differen
 | `JWT_SECRET` | dev default | **required in production**, ≥32 random chars |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | `admin@krikbuzz.local` / `admin123` | hashed, seeded only when `ADMIN_SEED_ENABLED=true` |
 | `ADMIN_SEED_ENABLED` | `true` dev / `false` prod | disables public admin credentials |
+| `ADMIN_BOOTSTRAP_TOKEN` | empty | enables one controlled `POST /api/auth/admin-bootstrap` for judges |
 | `DB_DRIVER` | `sqlite` | `sqlite` locally, `postgres` in production |
 | `DB_PATH` | `./data/krikbuzz.db` | SQLite file (local only, WAL) |
 | `DATABASE_URL` / `PG_POOL_MAX` | empty / `20` | Postgres connection string and pool size |
@@ -75,8 +76,10 @@ Set `CORS_ORIGIN=https://live.example.com` when the UI is served from a differen
 | `REDIS_URL` | empty | enables cross-instance pub/sub, durable ball Streams, shared rate limits, fenced simulator leader leases |
 | `CORS_ORIGIN` | empty | comma-separated origins; empty = same-origin only in prod |
 | `API_RATE_LIMIT` | `300` | POST requests per IP per minute; GET reads are unlimited |
+| `AI_ASK_RATE_LIMIT` | `20` | Ask requests per user/IP per minute |
 | `SIMULATOR_ENABLED` / `SIM_INTERVAL_MS` | `true` / `2800` | demo ball cadence |
-| `INNINGS_BALLS` | `36` | legal balls before innings rollover |
+| `INNINGS_BALLS` | `36` | legal balls per innings (over limit) |
+| `INNINGS_BREAK_MS` / `MATCH_END_HOLD_MS` | `5000` / `10000` | duration of innings break and result display before next demo cycle |
 | `LLM_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | empty | any OpenAI-compatible endpoint; empty = deterministic mock |
 | `LLM_PROVIDER` | auto | `mock` or `openai-compatible` |
 | `LLM_TIMEOUT_MS` | `9000` | commentary must never block the feed |
@@ -118,6 +121,12 @@ Log lines are prefixed `[bus]`, `[ai]`, `[sim]`, `[jobs]`, `[error]` so you can 
 - Body limit, POST-per-IP rate limit, chat sliding-window limit, WebSocket payload cap, slow-client eviction.
 - Hybrid (rules + AI) moderation before chat is stored or broadcast; numeric and player–stat association guardrails on AI answers.
 - Run behind TLS; never expose Redis or the SQLite file publicly.
+
+## 8b. Judge setup: real AI and controlled admin access
+
+See `docs/AI_SETUP.md`. Configure `LLM_PROVIDER=openai-compatible`, `LLM_KEY` and `LLM_BASE_URL` so `/api/config` reports `"llmMode": "live"`; the deterministic mock remains the fallback. Set `ADMIN_BOOTSTRAP_TOKEN` to a host secret and issue one judge admin account via `POST /api/auth/admin-bootstrap` with `{"bootstrapToken":"...","email":"...","password":"..."}` (12+ char password). No public admin registration endpoint exists.
+
+To produce hosted performance evidence, run `BASE_URL=https://<your-host> npm run benchmark` from outside the server network; this writes `docs/PERFORMANCE_REPORT.md` with environment metadata and p50/p95/p99 figures. The 100k-fan number is a capacity model, not a measured benchmark.
 
 ## 9. Rollback
 

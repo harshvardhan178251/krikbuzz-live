@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
@@ -5,15 +6,15 @@ import {
 } from './contracts.js';
 import {
   createUser, getUserByEmail, publicUser, listMatches, getMatch, matchSummary,
-  getBallsSince, getPredictionState, insertPrediction, getPrediction,
+  getBallsSince, getPredictionState, insertPredictionAtomic,
   getLeaderboard, getOverPredictions, getOverRunTotal, insertChat, listChat,
-  buildFacts, getInningsSummary, getSnapshot, getOutboxPendingCount,
+  buildFacts, getInningsSummary, getSnapshot, getOutboxPendingCount, upsertAdmin,
 } from './db.js';
 import { hashPassword, verifyPassword, signToken, authenticate, requireAdmin, requestUser } from './auth.js';
 import { rateLimiter } from './ratelimit.js';
-import { getLlm, moderateWithPolicy } from './ai.js';
+import { getLlm, moderateWithPolicy, llmMode } from './ai.js';
 import { bus } from './bus.js';
-import { recordBall, getSimulatorHealth } from './simulator.js';
+import { recordBall, getSimulatorHealth, simulatorState } from './simulator.js';
 import { queueStats } from './jobs.js';
 import { socketStats } from './ws.js';
 import { config } from './config.js';
@@ -61,6 +62,24 @@ export function registerRoutes(app: FastifyInstance) {
     return { user: requestUser(req) };
   });
 
+  // Controlled judge/admin bootstrap: disabled unless ADMIN_BOOTSTRAP_TOKEN is
+  // configured on the host. No public admin registration endpoint exists.
+  app.post('/api/auth/admin-bootstrap', async (req, reply) => {
+    const body = z.object({
+      bootstrapToken: z.string().min(1),
+      email: z.string().trim().email().optional(),
+      password: z.string().min(12).optional(),
+      name: z.string().trim().min(1).max(80).optional(),
+    }).safeParse(req.body);
+    if (!body.success || !config.adminBootstrapToken || body.data.bootstrapToken !== config.adminBootstrapToken) {
+      return reply.code(404).send({ error: 'Not found' });
+    }
+    const email = body.data.email || config.adminEmail;
+    const password = body.data.password || `Admin-${randomUUID().replace(/-/g, '').slice(0, 16)}!`;
+    const admin = await upsertAdmin(email, password, body.data.name || 'Match Admin');
+    return reply.send({ token: signToken(admin), user: publicUser(admin), email, password });
+  });
+
   /* -------------------------------- matches -------------------------------- */
   app.get('/api/matches', async () => {
     const rows = await listMatches();
@@ -101,8 +120,10 @@ export function registerRoutes(app: FastifyInstance) {
   app.get('/api/config', async () => ({
     demoMatchId: 'demo',
     llm: getLlm().name,
+    llmMode: llmMode(),
+    adminSeedEnabled: config.adminSeedEnabled,
     moderationFailurePolicy: config.llm.moderationFailurePolicy,
-    rateLimit: { chatMessages: 5, windowSeconds: 10 },
+    rateLimit: { chatMessages: 5, windowSeconds: 10, askPerMinute: config.aiAskRateLimit },
   }));
 
   /* ------------------------------ predictions ------------------------------ */
@@ -120,27 +141,17 @@ export function registerRoutes(app: FastifyInstance) {
     await requireMatch(id);
     const body = parse(predictionSchema, req.body);
     const user = requestUser(req)!;
-    const state = await getPredictionState(id, user.id);
-
-    if (body.innings !== state.innings) {
-      return reply.code(409).send({ error: `Predictions for innings ${body.innings} are not open` });
+    // Atomic lock check + insert: a concurrent first delivery cannot race past validation.
+    const result = await insertPredictionAtomic(id, user.id, body.innings, body.over, body.bucket);
+    if (!result.ok) {
+      return reply.code(result.status).send({ error: result.error, openOver: result.openOver });
     }
-    if (body.over !== state.openOver) {
-      return reply.code(409).send({
-        error: `Predictions for over ${body.over} are locked. Only over ${state.openOver} is open.`,
-        openOver: state.openOver,
-      });
-    }
-    if (await getPrediction(id, user.id, body.innings, body.over)) {
-      return reply.code(409).send({ error: 'You already predicted this over' });
-    }
-
-    const prediction = await insertPrediction(id, user.id, body.innings, body.over, body.bucket);
-    bus.publish(id, 'prediction', { userId: user.id, over: body.over, bucket: body.bucket });
+    const p = result.prediction;
+    bus.publish(id, 'prediction', { userId: user.id, over: Number(p.over_no), bucket: p.bucket });
     return reply.code(201).send({
       prediction: {
-        innings: prediction.innings, over: prediction.over_no,
-        bucket: prediction.bucket, points: prediction.points,
+        innings: Number(p.innings), over: Number(p.over_no),
+        bucket: p.bucket, points: p.points,
       },
     });
   });
@@ -148,12 +159,12 @@ export function registerRoutes(app: FastifyInstance) {
   app.get('/api/matches/:id/predictions/:over', async (req) => {
     const { id, over } = req.params as { id: string; over: string };
     await requireMatch(id);
-    const innings = Number((req.query as any).innings) || (await getPredictionState(id)).innings;
+    const state = await getPredictionState(id);
+    const innings = Number((req.query as any).innings) || state.innings;
     return {
-      innings,
-      over: Number(over),
-      actualRuns: await getOverRunTotal(id, innings, Number(over)),
-      predictions: await getOverPredictions(id, innings, Number(over)),
+      innings, cycle: state.cycle, over: Number(over),
+      actualRuns: await getOverRunTotal(id, state.cycle, innings, Number(over)),
+      predictions: await getOverPredictions(id, state.cycle, innings, Number(over)),
     };
   });
 
@@ -196,14 +207,23 @@ export function registerRoutes(app: FastifyInstance) {
   });
 
   /* ------------------------------- ask the match ---------------------------- */
-  app.post('/api/matches/:id/ask', async (req) => {
+  app.post('/api/matches/:id/ask', async (req, reply) => {
     const { id } = req.params as { id: string };
     await requireMatch(id);
     const body = parse(askSchema, req.body);
+    const user = requestUser(req as any);
+    const quotaKey = `ask:${user ? `u:${user.id}` : `ip:${req.ip}`}:${id}`;
+    const limit = await rateLimiter.check(quotaKey, config.aiAskRateLimit, 60_000);
+    if (!limit.allowed) {
+      return reply.code(429).send({
+        error: 'Ask rate limit reached — please wait before asking again',
+        retryAfterMs: Math.ceil(limit.retryAfterMs),
+      });
+    }
     const facts = await buildFacts(id);
     if (!facts) throw Object.assign(new Error('No data available for this match'), { statusCode: 404 });
     const answer = await getLlm().ask(body.question, facts);
-    return { answer };
+    return { answer, asOfSeq: facts.lastBallSeq };
   });
 
   /* -------------------------------- summaries ------------------------------ */
@@ -230,7 +250,8 @@ export function registerRoutes(app: FastifyInstance) {
     redis: bus.usesRedis,
     llm: getLlm().name,
     dbDriver: config.dbDriver,
-    simulator: getSimulatorHealth(),
+    simulator: await simulatorState(),
+    match: await matchSummary((await getMatch('demo'))!),
     sockets: socketStats(),
     aiQueue: queueStats(),
     outboxPending: await getOutboxPendingCount(),
