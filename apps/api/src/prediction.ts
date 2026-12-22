@@ -1,31 +1,35 @@
 /**
- * Pure prediction-window logic. Kept separate from the database so the
- * boundary cases (especially an exact multiple of six legal balls) can be
- * unit-tested without a server.
+ * Pure prediction-window logic. Kept separate from the database so boundary
+ * cases can be unit-tested without a server.
  *
- * Definitions (1-indexed overs, legal balls only):
- *  - completedOvers = floor(legalBalls / 6)
- *  - an over is "in progress" when legalBalls % 6 > 0
- *  - startedOver    = the over that has begun and is therefore locked
- *  - openOver       = the next over that has NOT begun; this is the only over
- *                     for which a prediction is accepted
+ * Key rule: an over LOCKS on its FIRST DELIVERY — including a wide or no-ball.
+ * Legal balls still determine over boundaries and completed overs.
+ *
+ *  - legalBalls            = count of legal deliveries this innings
+ *  - activeOver            = floor(legalBalls / 6) + 1
+ *  - deliveriesInActiveOver = ALL deliveries (legal + extras) in activeOver
+ *  - started               = deliveriesInActiveOver > 0
+ *  - openOver              = the only over accepting predictions
  */
-export function predictionWindow(legalBalls: number) {
+export function predictionWindow(legalBalls: number, deliveriesInActiveOver = 0) {
   const safeBalls = Math.max(0, Math.floor(legalBalls));
+  const safeDeliveries = Math.max(0, Math.floor(deliveriesInActiveOver));
   const completedOvers = Math.floor(safeBalls / 6);
   const ballsIntoOver = safeBalls % 6;
-  const inProgress = ballsIntoOver > 0;
-  const startedOver = inProgress ? completedOvers + 1 : completedOvers;
-  const openOver = Math.max(1, completedOvers + (inProgress ? 2 : 1));
+  const activeOver = completedOvers + 1;
+  const started = safeDeliveries > 0;
+  const startedOver = started ? activeOver : Math.max(0, activeOver - 1);
+  const openOver = started ? activeOver + 1 : activeOver;
   return {
     legalBalls: safeBalls,
     completedOvers,
     ballsIntoOver,
-    inProgress,
+    deliveriesInActiveOver: safeDeliveries,
+    inProgress: started,
     startedOver,
-    currentOver: inProgress ? startedOver : null,
+    currentOver: started ? activeOver : null,
     openOver,
-    locked: inProgress,
+    locked: started,
   };
 }
 

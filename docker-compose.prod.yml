@@ -8,10 +8,17 @@ services:
       NODE_ENV: production
       PORT: "3000"
       HOST: 0.0.0.0
+      # Production uses Postgres for concurrent writes; SQLite remains the local default.
+      DB_DRIVER: postgres
+      DATABASE_URL: postgres://krikbuzz:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/krikbuzz
+      PG_POOL_MAX: ${PG_POOL_MAX:-20}
       # Required in production — the app refuses to boot with default values.
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to a random 32+ char string}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set a strong ADMIN_PASSWORD}
+      # Public deployments should NOT seed an admin login. Set ADMIN_SEED_ENABLED=true
+      # only for an internal admin-controlled environment with a strong password.
+      ADMIN_SEED_ENABLED: ${ADMIN_SEED_ENABLED:-false}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@krikbuzz.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       CORS_ORIGIN: ${CORS_ORIGIN:-}
       REDIS_URL: redis://redis:6379
       SIM_INTERVAL_MS: ${SIM_INTERVAL_MS:-2800}
@@ -20,13 +27,31 @@ services:
       LLM_KEY: ${LLM_KEY:-}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.groq.com/openai/v1}
       LLM_MODEL: ${LLM_MODEL:-llama-3.3-70b-versatile}
+      MODERATION_FAILURE_POLICY: ${MODERATION_FAILURE_POLICY:-rules-fallback}
       API_RATE_LIMIT: ${API_RATE_LIMIT:-300}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     volumes:
       - krikbuzz-data:/app/data
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: krikbuzz
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_DB: krikbuzz
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U krikbuzz -d krikbuzz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   redis:
     image: redis:7-alpine
@@ -42,4 +67,5 @@ services:
 
 volumes:
   krikbuzz-data:
+  pg-data:
   redis-data:

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 const { bucketForRuns, scorePrediction, formatOvers, runRate, computeScorecard } =
   await import('../src/scorecard.ts');
-const { guardAnswer, REFUSAL, MockProvider } = await import('../src/ai.ts');
+const { guardAnswer, verifyStructuredFacts, ruleModerate, REFUSAL, MockProvider } = await import('../src/ai.ts');
 const { rateLimiter } = await import('../src/ratelimit.ts');
 const { predictionWindow } = await import('../src/prediction.ts');
 
@@ -42,20 +42,23 @@ test('overs and run rate use legal balls only', () => {
   assert.equal(card.runRate, '24.00');
 });
 
-test('prediction window locks the started over and opens exactly the next one', () => {
+test('prediction window locks on the FIRST delivery, including extras', () => {
+  // [legalBalls, deliveriesInActiveOver, startedOver, openOver, locked]
   const cases = [
-    [0, 0, 1, false],   // no ball: over 1 is open
-    [5, 1, 2, true],    // over 1 in progress: over 2 is open
-    [6, 1, 2, false],   // over 1 complete: over 2 is open (the old bug opened over 1 again)
-    [7, 2, 3, true],    // over 2 in progress: over 3 is open
-    [12, 2, 3, false],  // over 2 complete: over 3 is open
-    [13, 3, 4, true],
+    [0, 0, 0, 1, false],  // no ball: over 1 is open
+    [0, 1, 1, 2, true],   // a WIDE is the first delivery: over 1 is locked
+    [5, 6, 1, 2, true],   // over 1 in progress: over 2 is open
+    [6, 0, 1, 2, false],  // over 1 complete: over 2 is open
+    [6, 1, 2, 3, true],   // first delivery of over 2 is a no-ball: over 2 locked
+    [7, 2, 2, 3, true],   // over 2 in progress: over 3 is open
+    [12, 0, 2, 3, false], // over 2 complete: over 3 is open
+    [13, 3, 3, 4, true],
   ];
-  for (const [balls, startedOver, openOver, locked] of cases) {
-    const w = predictionWindow(balls);
-    assert.equal(w.startedOver, startedOver, `startedOver at ${balls} legal balls`);
-    assert.equal(w.openOver, openOver, `openOver at ${balls} legal balls`);
-    assert.equal(w.locked, locked, `locked at ${balls} legal balls`);
+  for (const [balls, deliveries, startedOver, openOver, locked] of cases) {
+    const w = predictionWindow(balls, deliveries);
+    assert.equal(w.startedOver, startedOver, `startedOver at ${balls}/${deliveries}`);
+    assert.equal(w.openOver, openOver, `openOver at ${balls}/${deliveries}`);
+    assert.equal(w.locked, locked, `locked at ${balls}/${deliveries}`);
   }
 });
 
@@ -65,6 +68,41 @@ test('AI guardrail rejects numbers that are not in the facts', () => {
   assert.equal(guardAnswer('The score is 99 for 3.', facts), REFUSAL);
   assert.equal(guardAnswer('They scored 400 runs.', facts), REFUSAL);
   assert.equal(guardAnswer('', facts), REFUSAL);
+});
+
+test('structured facts validation rejects wrong player-stat associations', () => {
+  const facts = {
+    match: { innings: 1 },
+    score: { runs: 42, wickets: 3, overs: '6.2', runRate: '6.72', legalBalls: 38 },
+    matchTotals: { runs: 42, wickets: 3 },
+    extras: 2,
+    boundaries: { fours: 3, sixes: 1 },
+    topScorers: [
+      { batter: 'Rohit Sharma', runs: 42, ballsFaced: 20 },
+      { batter: 'Virat Kohli', runs: 12, ballsFaced: 10 },
+    ],
+    bowlers: [{ bowler: 'Pat Cummins', wickets: 3, runsConceded: 18 }],
+    playerStats: [
+      { name: 'Rohit Sharma', metric: 'runs', value: 42 },
+      { name: 'Rohit Sharma', metric: 'ballsFaced', value: 20 },
+      { name: 'Virat Kohli', metric: 'runs', value: 12 },
+      { name: 'Virat Kohli', metric: 'ballsFaced', value: 10 },
+      { name: 'Pat Cummins', metric: 'wickets', value: 3 },
+      { name: 'Pat Cummins', metric: 'runsConceded', value: 18 },
+    ],
+  };
+  assert.equal(verifyStructuredFacts('Virat Kohli has 12 runs.', facts), 'Virat Kohli has 12 runs.');
+  // 42 exists in the facts (it belongs to Rohit and to the team score),
+  // but attributing it to Kohli must be refused.
+  assert.equal(verifyStructuredFacts('Virat Kohli scored 42 runs.', facts), REFUSAL);
+  assert.equal(verifyStructuredFacts('Pat Cummins took 3 wickets.', facts), 'Pat Cummins took 3 wickets.');
+  assert.equal(verifyStructuredFacts('Pat Cummins took 5 wickets.', facts), REFUSAL);
+  assert.equal(guardAnswer('Virat Kohli scored 99 runs.', facts), REFUSAL);
+});
+
+test('rule-based moderation blocks abuse independently of the provider', () => {
+  assert.equal(ruleModerate('You idiot').allowed, false);
+  assert.equal(ruleModerate('Go India!').allowed, true);
 });
 
 test('mock moderation blocks abuse and allows normal fan chat', async () => {

@@ -84,11 +84,30 @@ This is a deliberate CQRS-ish split: the write model is the ball/outbox tables; 
 
 ## 7. Tradeoffs we consciously accepted
 
-- **SQLite over Postgres:** zero infrastructure and deterministic local startup. Costs: single-writer scaling, and multi-host deployments must migrate the isolated `db.ts` layer.
+- **SQLite locally, Postgres in production:** SQLite gives zero-infrastructure local startup while Postgres removes the single-writer ceiling under production load. Both share one portable BIGINT schema behind `sql.ts`; the cost is maintaining two SQL dialects (small, contained to one file).
 - **Vanilla PWA over Next.js:** no build step, one origin, tiny attack surface. Costs: no SSR/SEO, which is irrelevant for an authenticated live match centre.
 - **Mock LLM by default:** fully functional with no key and no cost. Costs: less varied commentary until a real provider is configured.
 - **At-least-once events:** simpler and robust; requires idempotent consumers, which seq dedup already provides.
 - **Global POST rate limit by IP:** protects expensive endpoints but can penalise NAT-heavy crowds; tune `API_RATE_LIMIT` or move the limit to the edge.
+
+## 7b. Hackathon hardening upgrades (14-point checklist)
+
+| # | Improvement | Implementation |
+|---|---|---|
+| 1 | Lock on first delivery, not first legal ball | `predictionWindow(legalBalls, deliveriesInActiveOver)` + `getDeliveryCountInOver()` in `db.ts`; a wide/no-ball flips `locked` and advances `openOver`. Unit + contract tests cover a wide as the first ball. |
+| 2 | Validate player–stat associations | SQL builds `playerStats` (`{name, metric, value}`); `verifyStructuredFacts()` checks clause-level player↔number associations in addition to the global numeric guard, so "Kohli scored 42" is refused when 42 belongs to another player. |
+| 3 | Postgres in production, SQLite locally | `sql.ts` provides one async `QueryClient` over `node:sqlite` and `pg` with `?`→`$n` translation and `withTransaction()`. One portable BIGINT schema; `DB_DRIVER=postgres` in `docker-compose.prod.yml`. |
+| 4 | Durable fan-out for disconnected subscribers | Redis Streams (`XADD` with `seq`-derived IDs, `MAXLEN ~10000`, AOF) + bounded in-memory replay cache + SQL ball history. WS replay order: Stream → cache → paginated SQL. |
+| 5 | Reconnect storm protection | Replay cache + `/snapshot` one-call initial state + `limit` pagination on `/balls` + randomized client backoff (0.7–1.3×) + capped 2000-ball replay batches with client pagination catch-up. |
+| 6 | Slow-client handling | Per-socket bounded outbound queue (64), `bufferedAmount` cap (1 MB), close code 1008 for slow consumers, ping/pong heartbeat, and `slowClientsClosed` metric in `/api/stats`. |
+| 7 | Idempotent over settlement | `settlements` table with `PRIMARY KEY(match_id, innings, over)` inserted inside the settlement transaction; `ON CONFLICT DO NOTHING` makes duplicate calls a no-op. |
+| 8 | Leader leases + fencing | Redis Lua compare-and-renew lease with monotonic fencing token (`INCR krikbuzz:sim-epoch`); each tick verifies the lease still belongs to this token before bowling; atomic release on shutdown. |
+| 9 | Hybrid moderation + failure policy | Rule-based regex always runs first, then AI classifier. `MODERATION_FAILURE_POLICY=rules-fallback` (flag & allow) or `strict` (503 fail-closed). |
+| 10 | Resilient commentary | Bounded queue (depth 200, concurrency 2, 2 retries) + deterministic mock fallback; zero LLM calls on the ball hot path. |
+| 11 | Explicit run distinctions | `runs` (total), `batter_runs`, `extra_runs`, `extra_type`, `is_legal`, `is_wicket`, `wicket_type` are separate persisted fields; unit tests verify extras never inflate legal balls or batter runs. |
+| 12 | No public admin in prod | `ADMIN_SEED_ENABLED=false` by default in production; fail-fast on default `JWT_SECRET`/`ADMIN_PASSWORD`; admin password hashed with bcrypt. |
+| 13 | Progressive load testing | `npm run loadtest` ramps `STAGES=50,100,200` and reports p50/p95/p99, wall time, throughput and server heap/RSS from `/api/stats`. |
+| 14 | Restart recovery | Persistent seq/innings state, startup restoration log, watchdog on stalled ticks, `/api/stats` simulator health, Docker healthcheck + `restart: unless-stopped`. |
 
 ## 8. Next order of magnitude
 

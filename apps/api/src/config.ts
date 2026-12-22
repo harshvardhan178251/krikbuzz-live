@@ -45,14 +45,25 @@ function intEnv(name: string, fallback: number): number {
   return Number.isFinite(v) && v > 0 ? Math.floor(v) : fallback;
 }
 
+function isProductionValue() {
+  return (process.env.NODE_ENV || '').toLowerCase() === 'production';
+}
+
 export const config = {
   port: intEnv('PORT', 3000),
   host: process.env.HOST || '0.0.0.0',
   publicUrl: process.env.PUBLIC_URL || 'http://localhost:3000',
+  dbDriver: (process.env.DB_DRIVER || 'sqlite').toLowerCase() as 'sqlite' | 'postgres',
   dbPath: path.resolve(ROOT_DIR, process.env.DB_PATH || './data/krikbuzz.db'),
+  databaseUrl: process.env.DATABASE_URL || '',
+  pgPoolMax: intEnv('PG_POOL_MAX', 20),
   jwtSecret: process.env.JWT_SECRET || 'krikbuzz-dev-secret-change-me-please-32chars',
   adminEmail: (process.env.ADMIN_EMAIL || 'admin@krikbuzz.local').toLowerCase(),
   adminPassword: process.env.ADMIN_PASSWORD || 'admin123',
+  // A public production deployment must not ship a seeded admin login.
+  adminSeedEnabled: isProductionValue()
+    ? (process.env.ADMIN_SEED_ENABLED || 'false').toLowerCase() === 'true'
+    : (process.env.ADMIN_SEED_ENABLED ?? 'true').toLowerCase() === 'true',
   simulatorEnabled: (process.env.SIMULATOR_ENABLED ?? 'true').toLowerCase() !== 'false',
   simIntervalMs: intEnv('SIM_INTERVAL_MS', 2800),
   inningsBalls: intEnv('INNINGS_BALLS', 36),
@@ -66,6 +77,7 @@ export const config = {
     baseUrl: process.env.LLM_BASE_URL || 'https://api.groq.com/openai/v1',
     model: process.env.LLM_MODEL || 'llama-3.3-70b-versatile',
     timeoutMs: intEnv('LLM_TIMEOUT_MS', 9000),
+    moderationFailurePolicy: (process.env.MODERATION_FAILURE_POLICY || 'rules-fallback').toLowerCase(),
   },
   webDir: path.join(ROOT_DIR, 'apps', 'web'),
 };
@@ -78,8 +90,14 @@ if (isProduction) {
   if (config.jwtSecret.length < 32 || config.jwtSecret.startsWith('krikbuzz-dev')) {
     throw new Error('JWT_SECRET must be set to a random string of at least 32 characters in production');
   }
-  if (config.adminPassword === 'admin123') {
+  if (config.adminSeedEnabled && config.adminPassword === 'admin123') {
     throw new Error('ADMIN_PASSWORD must be changed from its development default in production');
+  }
+  if (config.dbDriver === 'postgres' && !config.databaseUrl) {
+    throw new Error('DATABASE_URL is required when DB_DRIVER=postgres');
+  }
+  if (config.dbDriver !== 'sqlite' && config.dbDriver !== 'postgres') {
+    throw new Error(`Unsupported DB_DRIVER: ${config.dbDriver}`);
   }
   if (!config.redisUrl) {
     console.warn('[config] Redis is not configured — this instance can only fan out to its own connected fans');

@@ -103,9 +103,11 @@
   }
 
   function scheduleReconnect() {
-    const delay = Math.min(state.reconnectDelay, 8000);
-    state.reconnectDelay = Math.min(delay * 2, 8000);
-    setTimeout(connect, delay);
+    // Randomized backoff prevents a thundering herd when the hub restarts.
+    const base = Math.min(state.reconnectDelay, 8000);
+    state.reconnectDelay = Math.min(base * 2, 8000);
+    const jittered = Math.round(base * (0.7 + Math.random() * 0.6));
+    setTimeout(connect, jittered);
   }
 
   let overRefreshTimer = null;
@@ -134,6 +136,8 @@
         state.caughtUp = true;
         setConnection('live', 'LIVE');
         if (msg.count > 0) toast(`Caught up — ${msg.count} missed ball${msg.count === 1 ? '' : 's'} replayed`, 'info');
+        // Replay batches are capped; fetch further pages before going quiet.
+        if (msg.count >= 2000 && msg.lastSeq > state.lastSeq) void paginatedCatchUp();
         break;
       }
       case 'snapshot': {
@@ -328,32 +332,51 @@
   }
 
   /* --------------------------------- loaders -------------------------------- */
+  async function paginatedCatchUp() {
+    try {
+      for (let page = 0; page < 20; page++) {
+        const res = await api(`/api/matches/${MATCH_ID}/balls?since=${state.lastSeq}&limit=2000`);
+        if (!res.balls.length) break;
+        for (const ball of res.balls) {
+          if (ball.seq <= state.lastSeq) continue;
+          state.lastSeq = ball.seq;
+          localStorage.setItem(LS.seq, String(ball.seq));
+          state.balls.push(ball);
+        }
+        if (state.balls.length > 400) state.balls.splice(0, state.balls.length - 400);
+        renderScore();
+        renderFeed();
+        if (res.balls.length < 2000) break;
+      }
+    } catch { /* live stream continues regardless */ }
+  }
+
   async function loadAll() {
     try {
-      const [configRes, matchesRes, boardRes, chatRes, predRes] = await Promise.all([
-        api('/api/config'), api('/api/matches'), api(`/api/matches/${MATCH_ID}/leaderboard`),
-        api(`/api/matches/${MATCH_ID}/chat`), api(`/api/matches/${MATCH_ID}/predictions`),
+      // One snapshot call replaces four round trips on initial load.
+      const [configRes, snapRes, chatRes] = await Promise.all([
+        api('/api/config'),
+        api(`/api/matches/${MATCH_ID}/snapshot`),
+        api(`/api/matches/${MATCH_ID}/chat`),
       ]);
+      const snap = snapRes.snapshot;
       state.llm = configRes.llm;
       $('footer-llm').textContent = `AI: ${state.llm}`;
-      state.match = matchesRes.matches.find((m) => m.id === MATCH_ID) || matchesRes.matches[0];
-      state.leaderboard = boardRes.leaderboard;
+      state.match = snap.match;
+      state.leaderboard = snap.leaderboard || [];
+      state.predictionState = snap.prediction;
       state.chat = chatRes.messages;
-      state.predictionState = predRes.state;
       renderMatchMeta();
       renderLeaderboard();
       renderChat();
       renderPredictionState();
-      if (!state.balls.length && state.match && state.match.lastSeq > 0) {
-        const res = await api(`/api/matches/${MATCH_ID}/balls?since=${Math.max(0, state.match.lastSeq - 40)}`);
-        state.balls = res.balls;
-        state.lastSeq = Math.max(state.lastSeq, state.match.lastSeq);
-        renderScore();
-        renderFeed();
-      } else {
-        renderScore();
-        renderFeed();
+      if (!state.balls.length && snap.recentBalls?.length) {
+        state.balls = snap.recentBalls;
+        state.lastSeq = Math.max(state.lastSeq, snap.match.lastSeq);
+        localStorage.setItem(LS.seq, String(state.lastSeq));
       }
+      renderScore();
+      renderFeed();
     } catch (err) {
       console.warn('[load]', err);
       const cached = safeJson(localStorage.getItem(LS.score));

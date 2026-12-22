@@ -6,7 +6,8 @@ import websocket from '@fastify/websocket';
 import { config, isProduction } from './config.js';
 import { bus } from './bus.js';
 import { rateLimiter } from './ratelimit.js';
-import { seed, setCommentaryPublisher, setEventPublisher, flushOutbox } from './db.js';
+import { initDb, seed, setCommentaryPublisher, setEventPublisher, flushOutbox } from './db.js';
+import { closeSql } from './sql.js';
 import { registerRoutes } from './routes.js';
 import { registerWebSocket } from './ws.js';
 import { startSimulator, stopSimulator } from './simulator.js';
@@ -51,7 +52,8 @@ function registerWeb(app: FastifyInstance) {
 }
 
 export async function buildServer(options: BuildOptions = {}): Promise<FastifyInstance> {
-  seed();
+  await initDb();
+  await seed();
   setCommentaryPublisher((matchId, seq, text) => {
     bus.publish(matchId, 'commentary', { seq, text });
   });
@@ -129,8 +131,11 @@ export async function start() {
   const app = await buildServer({ logger: config.logLevel === 'debug' });
   await app.listen({ port: config.port, host: config.host });
   // Safety net: anything that failed to publish on the hot path is retried here.
+  let flushing = false;
   outboxTimer = setInterval(() => {
-    try { flushOutbox(); } catch { /* retried on the next tick */ }
+    if (flushing) return;
+    flushing = true;
+    void flushOutbox().catch(() => {}).finally(() => { flushing = false; });
   }, 1000);
   outboxTimer.unref?.();
   console.log(`[krikbuzz] listening on http://${config.host}:${config.port}`);
@@ -142,6 +147,7 @@ export async function shutdown(app?: FastifyInstance) {
   if (outboxTimer) clearInterval(outboxTimer);
   outboxTimer = null;
   stopSimulator();
-  try { flushOutbox(); } catch { /* best effort on shutdown */ }
+  try { await flushOutbox(); } catch { /* best effort on shutdown */ }
   await app?.close();
+  await closeSql();
 }

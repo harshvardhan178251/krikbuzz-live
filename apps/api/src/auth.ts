@@ -27,12 +27,12 @@ export function signToken(user: { id: string; role: string }): string {
 }
 
 /** Returns the user for a token, or null. Never throws. */
-export function userFromToken(token: string | undefined | null): AuthedUser | null {
+export async function userFromToken(token: string | undefined | null): Promise<AuthedUser | null> {
   if (!token) return null;
   try {
     const payload = jwt.verify(token, config.jwtSecret) as { sub: string };
     if (!payload || typeof payload.sub !== 'string') return null;
-    const row = getUserById(payload.sub);
+    const row = await getUserById(payload.sub);
     return row ? publicUser(row) : null;
   } catch {
     return null;
@@ -47,7 +47,7 @@ function bearer(req: FastifyRequest): string | null {
 }
 
 export async function authenticate(req: FastifyRequest, reply: FastifyReply) {
-  const user = userFromToken(bearer(req));
+  const user = await userFromToken(bearer(req));
   if (!user) {
     return reply.code(401).send({ error: 'Authentication required' });
   }

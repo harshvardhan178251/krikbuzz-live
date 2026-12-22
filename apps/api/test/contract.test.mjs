@@ -133,9 +133,8 @@ test('admin-only simulation is enforced on the server', async () => {
   assert.ok(Number.isInteger(asAdmin.body.ball.seq));
 
   // The ball event was committed with the ball and dispatched from the outbox.
-  const { db } = await import('../src/db.ts');
-  const pending = db.prepare('SELECT COUNT(*) AS c FROM outbox WHERE published_at IS NULL').get();
-  assert.equal(Number(pending.c), 0, 'outbox is drained');
+  const stats = await request('GET', '/api/stats');
+  assert.equal(stats.body.outboxPending, 0, 'outbox is drained');
 });
 
 test('WebSocket: replay missed balls in order, then deliver live balls', async () => {
@@ -280,6 +279,40 @@ test('ask the match: grounded answers and refusal', async () => {
   const unknown = await request('POST', '/api/matches/demo/ask', { question: 'What is the weather in Delhi tomorrow?' });
   assert.equal(unknown.status, 200);
   assert.match(unknown.body.answer, /don't have that data/i);
+});
+
+test('predictions lock on the first delivery even when it is an extra', async () => {
+  const before = (await request('GET', '/api/matches/demo/predictions')).body.state;
+  const targetOver = before.openOver;
+  const wide = await request('POST', '/api/matches/demo/simulate', { extra: 'wide', runs: 1 }, adminToken);
+  assert.equal(wide.status, 200);
+  assert.equal(wide.body.ball.isLegal, false);
+
+  const after = (await request('GET', '/api/matches/demo/predictions')).body.state;
+  assert.equal(after.locked, true, 'a wide locks the over');
+  assert.ok(after.openOver > targetOver, 'the next over is now the only open window');
+
+  const late = await request('POST', '/api/matches/demo/predictions', {
+    innings: after.innings, over: targetOver, bucket: '0-5',
+  }, fanToken);
+  assert.equal(late.status, 409, 'cannot predict an over that already had an extra');
+});
+
+test('over settlement is idempotent', async () => {
+  const { settleOver } = await import('../src/db.ts');
+  const first = await settleOver('demo', 99, 1, 7);
+  assert.equal(first, true);
+  const second = await settleOver('demo', 99, 1, 99);
+  assert.equal(second, false, 'a second settlement is a no-op');
+});
+
+test('snapshot and paginated balls endpoints', async () => {
+  const snap = await request('GET', '/api/matches/demo/snapshot');
+  assert.equal(snap.status, 200);
+  assert.ok(snap.body.snapshot.match);
+  assert.ok(Array.isArray(snap.body.snapshot.recentBalls));
+  const paged = await request('GET', '/api/matches/demo/balls?since=0&limit=3');
+  assert.equal(paged.body.balls.length, 3);
 });
 
 test('web client is served from the same origin', async () => {

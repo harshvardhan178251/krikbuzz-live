@@ -5,24 +5,35 @@ import type { BallMessage } from './contracts.js';
 
 type Job = { task: () => Promise<void>; tries: number };
 
-/** Small in-process priority-free work queue with bounded concurrency and retries. */
+/**
+ * Bounded async work queue. Commentary NEVER sits on the WebSocket hot path:
+ * concurrency is capped, the queue is bounded (oldest pending job is dropped
+ * under extreme load), and a deterministic mock guarantees every ball gets a line.
+ */
 class WorkQueue {
   private queue: Job[] = [];
   private active = 0;
-  constructor(private concurrency = 2) {}
+  processed = 0;
+  dropped = 0;
+  failures = 0;
+  constructor(private concurrency = 2, private maxDepth = 200) {}
+
+  get depth() { return this.queue.length; }
 
   push(task: () => Promise<void>) {
+    if (this.queue.length >= this.maxDepth) {
+      this.queue.shift();
+      this.dropped++;
+    }
     this.queue.push({ task, tries: 0 });
     this.drain();
   }
-
-  get depth() { return this.queue.length; }
 
   private drain() {
     while (this.active < this.concurrency && this.queue.length) {
       const job = this.queue.shift()!;
       this.active++;
-      this.run(job).finally(() => {
+      void this.run(job).finally(() => {
         this.active--;
         this.drain();
       });
@@ -32,36 +43,38 @@ class WorkQueue {
   private async run(job: Job) {
     try {
       await job.task();
+      this.processed++;
     } catch (err) {
       if (job.tries < 2) {
         job.tries++;
         this.queue.push(job);
         setTimeout(() => this.drain(), 250 * job.tries);
       } else {
+        this.failures++;
         console.warn('[jobs] job failed permanently:', (err as Error).message);
       }
     }
   }
 }
 
-const queue = new WorkQueue(2);
+export const aiQueue = new WorkQueue(2, 200);
 const mock = new MockProvider();
 
-/** Commentary is generated off the WebSocket hot path: the ball is already fanned out. */
 export function enqueueCommentary(matchId: string, ball: BallMessage) {
-  queue.push(async () => {
+  aiQueue.push(async () => {
     let text: string;
     try {
       text = await getLlm().commentary(ball);
-    } catch {
+    } catch (err) {
+      console.warn('[jobs] LLM commentary failed, using deterministic fallback:', (err as Error).message);
       text = await mock.commentary(ball);
     }
-    setCommentary(matchId, ball.seq, text);
+    await setCommentary(matchId, ball.seq, text);
   });
 }
 
 export function enqueueInningsSummary(matchId: string, innings: number, facts: Facts | null) {
-  queue.push(async () => {
+  aiQueue.push(async () => {
     if (!facts) return;
     let summary: string;
     try {
@@ -69,9 +82,16 @@ export function enqueueInningsSummary(matchId: string, innings: number, facts: F
     } catch {
       summary = await mock.summary(facts);
     }
-    saveInningsSummary(matchId, innings, summary);
+    await saveInningsSummary(matchId, innings, summary);
     bus.publish(matchId, 'innings_summary', { innings, summary });
   });
 }
 
-export function queueDepth() { return queue.depth; }
+export function queueStats() {
+  return {
+    depth: aiQueue.depth,
+    processed: aiQueue.processed,
+    dropped: aiQueue.dropped,
+    failures: aiQueue.failures,
+  };
+}

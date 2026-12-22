@@ -17,7 +17,7 @@ npm start
 Open **http://localhost:3000**. The demo match starts bowling immediately (one ball every ~2.8s, forever).
 
 ```bash
-npm test        # 18 unit + contract tests
+npm test        # 23 unit + contract tests
 npm run build   # TypeScript compile
 npm run loadtest # 50-client fan-out SLA check (server must be running)
 ```
@@ -77,7 +77,8 @@ All responses are JSON. Protected routes use `Authorization: Bearer <token>`.
 | GET | `/api/auth/me` | fan/admin | current user |
 | GET | `/api/matches` | — | all matches with live scoreboards |
 | GET | `/api/matches/:id` | — | one match |
-| GET | `/api/matches/:id/balls?since=<seq>` | — | every ball **after** `seq`, ascending |
+| GET | `/api/matches/:id/balls?since=<seq>&limit=<n>` | — | every ball **after** `seq`, ascending (paginated, max 2000) |
+| GET | `/api/matches/:id/snapshot` | — | match, leaderboard, prediction window and recent balls in one call |
 | GET | `/api/matches/:id/scoreboard` | — | runs, wickets, overs, run rate |
 | POST | `/api/matches/:id/predictions` | fan | `{innings,over,bucket}` where bucket is `0-5`, `6-10`, `11+` |
 | GET | `/api/matches/:id/predictions` | — | open over, lock state, my pick, completed overs |
@@ -166,12 +167,12 @@ Both instances publish each ball to `krikbuzz:match:demo`; each fans out to its 
 
 ## Tests
 
-`npm test` runs 18 tests with Node's built-in test runner:
+`npm test` runs 23 tests with Node's built-in test runner:
 
 - **Unit:** bucket boundaries, 10/3/0 scoring, legal-ball overs and run rate, AI numeric guardrail, moderation rules, commentary grounding, rate limiter.
 - **Contract:** health, signup/login/roles, admin-only simulate, sequenced balls and `since` replay, WebSocket replay order + live delivery, **50 clients receive one ball in <1 s**, prediction lock/duplicate/scoring, chat 429/422/realtime, grounded Ask + refusal, static PWA served.
 
-`npm run loadtest` reproduces the 50-client SLA against a running server and reports the measured fan-out latency.
+`npm run loadtest` runs progressive stages (`STAGES=50,100,200`) against a running server and reports p50/p95/p99 delivery latency, throughput and server memory.
 
 ---
 

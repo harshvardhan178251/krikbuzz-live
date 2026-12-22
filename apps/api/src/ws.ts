@@ -1,63 +1,90 @@
 import type { FastifyInstance } from 'fastify';
 import { bus, type Envelope } from './bus.js';
 import { userFromToken, tokenFromAnywhere } from './auth.js';
-import {
-  getMatch, matchSummary, getBallsSince, getAllBalls, getLeaderboard,
-} from './db.js';
+import { getMatch, matchSummary, getBallsSince, getLatestBall, getLeaderboard } from './db.js';
 import { DEMO_MATCH_ID } from './config.js';
 import type { BallMessage } from './contracts.js';
 
-function send(ws: any, payload: unknown) {
-  if (!ws || ws.readyState !== 1) return;
-  try { ws.send(JSON.stringify(payload)); } catch { /* socket closing */ }
+let activeClients = 0;
+let slowClientsClosed = 0;
+
+export function socketStats() {
+  return { activeClients, slowClientsClosed };
 }
 
+const MAX_QUEUED = 64;
+const MAX_BUFFERED_BYTES = 1_000_000;
+
 export async function registerWebSocket(app: FastifyInstance) {
-  app.get('/ws', { websocket: true }, (socketArg: any, req: any) => {
-    // @fastify/websocket v11 passes the WebSocket directly; older versions wrap it in `.socket`.
+  app.get('/ws', { websocket: true }, async (socketArg: any, req: any) => {
     const ws = socketArg?.socket ?? socketArg;
     let url: URL;
-    try {
-      url = new URL(req.url, 'http://localhost');
-    } catch {
-      ws.close(4400, 'Bad request');
-      return;
-    }
+    try { url = new URL(req.url, 'http://localhost'); }
+    catch { ws.close(4400, 'Bad request'); return; }
 
     const matchId = url.searchParams.get('matchId') || DEMO_MATCH_ID;
     const rawSince = url.searchParams.get('since');
     const token = tokenFromAnywhere(req as any, url);
-    const user = userFromToken(token);
+    const user = await userFromToken(token);
 
     if (token && !user) {
-      send(ws, { type: 'error', error: 'Invalid token' });
+      try { ws.send(JSON.stringify({ type: 'error', error: 'Invalid token' })); } catch {}
       ws.close(4401, 'Invalid token');
       return;
     }
-    if (!getMatch(matchId)) {
-      send(ws, { type: 'error', error: 'Match not found' });
+    if (!(await getMatch(matchId))) {
+      try { ws.send(JSON.stringify({ type: 'error', error: 'Match not found' })); } catch {}
       ws.close(4404, 'Match not found');
       return;
     }
 
-    const all = getAllBalls(matchId);
-    const latestSeq = all.length ? all[all.length - 1].seq : 0;
+    const latest = await getLatestBall(matchId);
+    const latestSeq = latest?.seq ?? 0;
     const requested = rawSince !== null && Number.isFinite(Number(rawSince)) ? Number(rawSince) : null;
-    // A stale/foreign checkpoint (e.g. localStorage from a reset database)
-    // must not freeze the client out of all future live balls.
+    // A stale/foreign checkpoint must never freeze the client out of live balls.
     const since = requested === null ? null : Math.max(-1, Math.min(requested, latestSeq));
     const baseline = since === null ? Math.max(-1, latestSeq - 100) : since;
-    const missed: BallMessage[] = since === null
-      ? all.filter((b) => b.seq > baseline)
-      : getBallsSince(matchId, Number.isFinite(since) ? since : -1);
 
-    // Register BEFORE replaying so no live ball can slip between the snapshot and "going live".
+    // Subscribe BEFORE replay so no live ball can slip between snapshot and "going live".
     let buffering = true;
     const pending: Envelope[] = [];
     const unsubscribe = bus.subscribe(matchId, (envelope) => {
       if (buffering) pending.push(envelope);
-      else dispatch(envelope);
+      else enqueue({ type: envelope.type, ...envelope.payload });
     });
+
+    activeClients++;
+    let heartbeat: ReturnType<typeof setInterval> | null = null;
+    let draining = false;
+    const outbound: unknown[] = [];
+
+    function dropSlowConsumer() {
+      slowClientsClosed++;
+      try { ws.close(1008, 'Slow consumer'); } catch {}
+      unsubscribe();
+      if (heartbeat) clearInterval(heartbeat);
+    }
+
+    function enqueue(payload: unknown) {
+      if (ws.readyState !== 1) return;
+      if (ws.bufferedAmount > MAX_BUFFERED_BYTES || outbound.length >= MAX_QUEUED) {
+        dropSlowConsumer();
+        return;
+      }
+      outbound.push(payload);
+      if (!draining) drain();
+    }
+
+    function drain() {
+      draining = true;
+      while (outbound.length && ws.readyState === 1 && ws.bufferedAmount < MAX_BUFFERED_BYTES) {
+        const payload = outbound.shift()!;
+        try { ws.send(JSON.stringify(payload)); }
+        catch { dropSlowConsumer(); return; }
+      }
+      draining = false;
+      if (outbound.length && ws.readyState === 1) setTimeout(drain, 50);
+    }
 
     const replayed = new Set<number>();
     let lastSentSeq = baseline;
@@ -65,70 +92,74 @@ export async function registerWebSocket(app: FastifyInstance) {
     function dispatch(envelope: Envelope) {
       if (envelope.type === 'ball') {
         const ball = envelope.payload as BallMessage;
-        if (ball.seq <= lastSentSeq) return; // dedup: replay already delivered it
+        if (ball.seq <= lastSentSeq) return; // dedup replay/live overlap
         lastSentSeq = ball.seq;
-        send(ws, ball);
+        enqueue(ball);
         return;
       }
-      send(ws, { type: envelope.type, ...envelope.payload });
+      enqueue({ type: envelope.type, ...envelope.payload });
     }
 
-    // 1) Replay every missed ball, strictly in ascending seq order.
-    for (const ball of missed) {
-      send(ws, ball);
-      replayed.add(ball.seq);
-      lastSentSeq = ball.seq;
+    try {
+      // Replay order: durable Redis Stream -> in-memory cache -> SQL (paginated).
+      let missed: BallMessage[] | null = await bus.readBallStream(matchId, baseline);
+      if (!missed) {
+        missed = bus.cacheCovers(matchId, baseline)
+          ? bus.cachedBallsSince(matchId, baseline)
+          : await getBallsSince(matchId, baseline, 2000);
+      }
+
+      for (const ball of missed) {
+        if (ball.seq <= lastSentSeq) continue;
+        enqueue(ball);
+        replayed.add(ball.seq);
+        lastSentSeq = ball.seq;
+      }
+      enqueue({
+        type: 'replay_complete', matchId, since: since ?? baseline,
+        lastSeq: latestSeq, count: missed.length, caughtUp: true,
+      });
+      enqueue({
+        type: 'snapshot',
+        match: await matchSummary((await getMatch(matchId))!),
+        leaderboard: await getLeaderboard(matchId),
+        you: user ? { id: user.id, name: user.name } : null,
+      });
+
+      buffering = false;
+      pending.sort((a, b) => {
+        if (a.type === 'ball' && b.type === 'ball') return a.payload.seq - b.payload.seq;
+        return a.ts - b.ts;
+      });
+      for (const envelope of pending) {
+        if (envelope.type === 'ball' && replayed.has(envelope.payload.seq)) continue;
+        dispatch(envelope);
+      }
+    } catch (err) {
+      console.warn('[ws] replay failed:', (err as Error).message);
+      enqueue({ type: 'error', error: 'Replay failed' });
     }
 
-    // 2) Tell the client it is caught up, before any live ball is delivered.
-    send(ws, {
-      type: 'replay_complete',
-      matchId,
-      since: since ?? baseline,
-      lastSeq: latestSeq,
-      count: missed.length,
-      caughtUp: true,
-    });
-
-    // 3) Snapshot gives a fresh client an immediate scoreboard + standings.
-    send(ws, {
-      type: 'snapshot',
-      match: matchSummary(getMatch(matchId)),
-      leaderboard: getLeaderboard(matchId).slice(0, 20),
-      you: user ? { id: user.id, name: user.name } : null,
-    });
-
-    // 4) Flush live balls buffered during replay, dropping anything already replayed.
-    buffering = false;
-    pending.sort((a, b) => {
-      if (a.type === 'ball' && b.type === 'ball') return a.payload.seq - b.payload.seq;
-      return a.ts - b.ts;
-    });
-    for (const envelope of pending) {
-      if (envelope.type === 'ball' && replayed.has(envelope.payload.seq)) continue;
-      dispatch(envelope);
-    }
-
-    // Heartbeat keeps proxies from dropping idle connections.
     let alive = true;
     ws.on('pong', () => { alive = true; });
-    const heartbeat = setInterval(() => {
-      if (!alive) { ws.terminate(); return; }
+    heartbeat = setInterval(() => {
+      if (!alive) { dropSlowConsumer(); return; }
       alive = false;
-      try { ws.ping(); } catch { ws.terminate(); }
+      try { ws.ping(); } catch { dropSlowConsumer(); }
     }, 25_000);
     heartbeat.unref?.();
 
     ws.on('close', () => {
+      activeClients = Math.max(0, activeClients - 1);
       unsubscribe();
-      clearInterval(heartbeat);
+      if (heartbeat) clearInterval(heartbeat);
     });
     ws.on('error', () => {
+      activeClients = Math.max(0, activeClients - 1);
       unsubscribe();
-      clearInterval(heartbeat);
+      if (heartbeat) clearInterval(heartbeat);
     });
-
-    // Inbound messages are intentionally ignored: this is a server-push channel.
+    // Inbound messages are ignored: this is a server-push channel.
     ws.on('message', () => {});
   });
 }

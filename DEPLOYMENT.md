@@ -1,6 +1,6 @@
 # Deployment guide
 
-Krikbuzz Live is a single Node service (REST + WebSocket + static PWA) with an optional Redis sidecar. There is no frontend build and no managed database to provision.
+Krikbuzz Live is a single Node service (REST + WebSocket + static PWA). Local development uses zero-infrastructure SQLite WAL; production uses PostgreSQL for concurrent writes plus Redis for pub/sub, durable streams and leader leases. The DB driver is selected by `DB_DRIVER=sqlite|postgres` and both share one portable schema.
 
 ## 1. Production build, without Docker
 
@@ -10,8 +10,11 @@ npm ci
 npm run build          # TypeScript -> apps/api/dist
 set JWT_SECRET=<random 32+ char string>
 set ADMIN_PASSWORD=<strong password>
+set ADMIN_SEED_ENABLED=false             # no public admin login on a demo deployment
 set NODE_ENV=production
-set REDIS_URL=redis://127.0.0.1:6379     # optional but recommended
+set DB_DRIVER=postgres
+set DATABASE_URL=postgres://krikbuzz:<password>@127.0.0.1:5432/krikbuzz
+set REDIS_URL=redis://127.0.0.1:6379
 npm run start:prod
 ```
 
@@ -21,12 +24,12 @@ The app **refuses to start** in production with the development JWT secret or ad
 
 ```bash
 set JWT_SECRET=<random 32+ char string>
-set ADMIN_PASSWORD=<strong password>
+set POSTGRES_PASSWORD=<strong database password>
 docker compose -f docker-compose.prod.yml up -d --build
 docker compose -f docker-compose.prod.yml logs -f api
 ```
 
-This starts the API and Redis, persists the SQLite database in the `krikbuzz-data` volume, and runs the API as the unprivileged `node` user with a container healthcheck. The simulator leader lock, pub/sub fan-out and rate-limit state all use Redis.
+This starts the API, PostgreSQL and Redis. The schema is created automatically on boot from the portable DDL in `src/db.ts`. Admin seeding is **disabled by default** in production (`ADMIN_SEED_ENABLED=false`), so a public demo has no guessable admin credentials; enable it only for internal controlled environments. The API runs as the unprivileged `node` user with a container healthcheck, `restart: unless-stopped`, Redis pub/sub + capped streams, and lease-based simulator leadership.
 
 ## 3. Reverse proxy (TLS + WebSocket upgrade)
 
@@ -62,8 +65,12 @@ Set `CORS_ORIGIN=https://live.example.com` when the UI is served from a differen
 | `NODE_ENV` | — | `production` enables strict config validation |
 | `PORT` / `HOST` | `3000` / `0.0.0.0` | one port for API + WS + PWA |
 | `JWT_SECRET` | dev default | **required in production**, ≥32 random chars |
-| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | `admin@krikbuzz.local` / `admin123` | password **required in production** |
-| `DB_PATH` | `./data/krikbuzz.db` | persistent SQLite file (WAL) |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | `admin@krikbuzz.local` / `admin123` | hashed, seeded only when `ADMIN_SEED_ENABLED=true` |
+| `ADMIN_SEED_ENABLED` | `true` dev / `false` prod | disables public admin credentials |
+| `DB_DRIVER` | `sqlite` | `sqlite` locally, `postgres` in production |
+| `DB_PATH` | `./data/krikbuzz.db` | SQLite file (local only, WAL) |
+| `DATABASE_URL` / `PG_POOL_MAX` | empty / `20` | Postgres connection string and pool size |
+| `MODERATION_FAILURE_POLICY` | `rules-fallback` | `strict` returns 503 when the AI moderator is unavailable |
 | `REDIS_URL` | empty | enables cross-instance pub/sub, shared rate limits, simulator leader election |
 | `CORS_ORIGIN` | empty | comma-separated origins; empty = same-origin only in prod |
 | `API_RATE_LIMIT` | `300` | POST requests per IP per minute; GET reads are unlimited |
@@ -76,28 +83,28 @@ Set `CORS_ORIGIN=https://live.example.com` when the UI is served from a differen
 
 ## 5. Persistence, backup, restore
 
-SQLite WAL is durable and safe for many readers + one writer. Back up with the SQLite CLI so WAL frames are included:
+For local SQLite, back up with the SQLite CLI so WAL frames are included:
 
 ```bash
 sqlite3 data/krikbuzz.db ".backup '/backup/krikbuzz-$(date +%F).db'"
 ```
 
-Restore by stopping the service, replacing the file (and removing `*.db-wal` / `*.db-shm`), then starting again. Sequences live in `matches.ball_counter`, so replay stays consistent across restores.
+For production PostgreSQL, use `pg_dump -Fc` (or managed automated snapshots). Restore by stopping the API, restoring the dump, then restarting. Sequences live in `matches.ball_counter`, so replay stays consistent across restores.
 
 ## 6. Scaling horizontally
 
 1. Run two or more API containers behind an L4 load balancer. No sticky sessions are required: replay state is in SQLite/Redis, not in process memory.
 2. Point every instance at the same `REDIS_URL`. Each ball is published once to `krikbuzz:match:<id>` and fanned out by every instance to its own sockets.
 3. A Redis lock (`krikbuzz:sim-leader`) elects exactly one simulator, so the demo is never double-bowled.
-4. Mount a shared SQLite file only if instances are on the same host filesystem; for multi-host, migrate `src/db.ts` to Postgres and keep the Redis bus. The route/handler layer is unchanged.
+4. Production already points every instance at the same PostgreSQL database and Redis, so multi-host scale-out needs no code changes. Tune `PG_POOL_MAX` × instances against Postgres `max_connections` (or put PgBouncer in front).
 
 ## 7. Verification and observability
 
 - Liveness: `GET /api/health`
-- Runtime state: `GET /api/stats` (uptime, instance id, Redis status, LLM provider)
-- Contract suite: `npm test`
-- Fan-out SLA: `npm run loadtest` (50 clients, one ball, measured latency)
-- Container healthcheck uses the same `/api/health` endpoint.
+- Runtime state: `GET /api/stats` (uptime, DB driver, Redis status, simulator lease/health/watchdog, socket and slow-client counts, AI queue depth, outbox backlog, heap/RSS memory)
+- Contract suite: `npm test` (23 tests)
+- Progressive fan-out SLA: `npm run loadtest` (`STAGES=50,100,200`, reports p50/p95/p99 latency, throughput and memory)
+- Container healthcheck uses `/api/health` and `restart: unless-stopped` provides automatic restart; on boot the simulator logs the restored `seq` from persistent storage.
 
 Log lines are prefixed `[bus]`, `[ai]`, `[sim]`, `[jobs]`, `[error]` so you can see which subsystem degraded.
 
@@ -113,4 +120,4 @@ Log lines are prefixed `[bus]`, `[ai]`, `[sim]`, `[jobs]`, `[error]` so you can 
 
 ## 9. Rollback
 
-Keep the previous image tag and the last SQLite backup. Roll back with `docker compose -f docker-compose.prod.yml up -d --build` using the prior image, then restore the DB file if a migration changed the schema. Because ball `seq` is stored, clients replay from their last seq without gaps after a rollback.
+Keep the previous image tag and the last database backup (`pg_dump` in production, SQLite `.backup` locally). Roll back with `docker compose -f docker-compose.prod.yml up -d --build` using the prior image, then restore the dump if a migration changed the schema. Because ball `seq` is stored, clients replay from their last seq without gaps after a rollback.

@@ -2,7 +2,7 @@ import { config } from './config.js';
 import type { Facts } from './db.js';
 import type { BallMessage } from './contracts.js';
 
-export type ModerationResult = { allowed: boolean; reason?: string };
+export type ModerationResult = { allowed: boolean; reason?: string; source?: string; flagged?: boolean };
 
 export interface LlmProvider {
   readonly name: string;
@@ -27,7 +27,48 @@ export function guardAnswer(answer: string, facts: unknown): string {
   return answer.trim();
 }
 
-/* --------------------------------- mock ----------------------------------- */
+/**
+ * Association guardrail: a number present in the facts is not enough if it is
+ * attributed to the WRONG player. Uses the SQL-derived `playerStats` map to
+ * verify that every number in a clause mentioning one player belongs to that
+ * player (or to explicitly contextual match-level totals).
+ */
+export function verifyStructuredFacts(answer: string, facts: Facts): string {
+  const base = guardAnswer(answer, facts);
+  if (base === REFUSAL) return REFUSAL;
+
+  const byPlayer = new Map<string, Set<string>>();
+  for (const stat of facts.playerStats ?? []) {
+    const key = stat.name.toLowerCase();
+    if (!byPlayer.has(key)) byPlayer.set(key, new Set());
+    byPlayer.get(key)!.add(String(stat.value));
+  }
+  const contextual = new Set(
+    (JSON.stringify({
+      score: facts.score,
+      matchTotals: facts.matchTotals,
+      extras: facts.extras,
+      boundaries: facts.boundaries,
+      innings: facts.match.innings,
+    }).match(/\d+(?:\.\d+)?/g) ?? [])
+  );
+
+  for (const clause of base.split(/(?<=[.!?])\s+|\s*\|\s*/)) {
+    const lower = clause.toLowerCase();
+    const mentioned = [...byPlayer.keys()].filter((name) => lower.includes(name));
+    if (mentioned.length !== 1) continue;
+    const allowed = new Set(byPlayer.get(mentioned[0])!);
+    // Only allow match-level numbers when the clause is about match totals.
+    if (/\b(score|overs|run rate|total|innings|sixes?|fours?|extras?|wickets have)\b/i.test(clause)) {
+      for (const n of contextual) allowed.add(n);
+    }
+    const used = clause.match(/\d+(?:\.\d+)?/g) ?? [];
+    if (used.some((n) => !allowed.has(n))) return REFUSAL;
+  }
+  return base;
+}
+
+/* --------------------------- hybrid moderation ---------------------------- */
 
 const ABUSE_PATTERNS: RegExp[] = [
   /\b(idiot|idiots|stupid|moron|morons|dumb|fool|loser|trash|garbage|bastard|bitch|shit|fuck|fucking|slut|rape|rapist)\b/i,
@@ -35,6 +76,37 @@ const ABUSE_PATTERNS: RegExp[] = [
   /\b(nazi|racist|terrorist)\b/i,
   /[💀☠]{2,}|(?:👎){3,}/,
 ];
+
+export function ruleModerate(text: string): ModerationResult {
+  const hit = ABUSE_PATTERNS.find((re) => re.test(text));
+  return hit ? { allowed: false, reason: 'Message contains abusive language', source: 'rules' } : { allowed: true, source: 'rules' };
+}
+
+export type ModerationVerdict = ModerationResult & { source: 'rules' | 'ai' | 'rules-fallback' };
+
+/**
+ * Hybrid moderation + explicit provider-failure policy:
+ *  1. Rule-based check always runs first (fast, deterministic).
+ *  2. AI classifier decides borderline cases.
+ *  3. On AI failure: `MODERATION_FAILURE_POLICY=strict` returns 503 (fail closed);
+ *     default `rules-fallback` accepts rule-clean messages and flags them.
+ */
+export async function moderateWithPolicy(text: string): Promise<ModerationVerdict> {
+  const rules = ruleModerate(text);
+  if (!rules.allowed) return rules as ModerationVerdict;
+  try {
+    const ai = await getLlm().moderate(text);
+    return { ...ai, source: 'ai' } as ModerationVerdict;
+  } catch (err) {
+    console.warn('[moderation] provider failed:', (err as Error).message);
+    if (config.llm.moderationFailurePolicy === 'strict') {
+      throw Object.assign(new Error('Moderation service unavailable'), { statusCode: 503 });
+    }
+    return { allowed: true, source: 'rules-fallback', flagged: true } as ModerationVerdict;
+  }
+}
+
+/* --------------------------------- mock ----------------------------------- */
 
 export class MockProvider implements LlmProvider {
   readonly name = 'mock-deterministic';
@@ -63,9 +135,7 @@ export class MockProvider implements LlmProvider {
   }
 
   async moderate(text: string): Promise<ModerationResult> {
-    const hit = ABUSE_PATTERNS.find((re) => re.test(text));
-    if (hit) return { allowed: false, reason: 'Message contains abusive language' };
-    return { allowed: true };
+    return ruleModerate(text);
   }
 
   async ask(question: string, facts: Facts): Promise<string> {
@@ -103,7 +173,7 @@ export class MockProvider implements LlmProvider {
       answer = `This is ${facts.match.teamA} versus ${facts.match.teamB}.`;
     }
 
-    return answer ? guardAnswer(answer, facts) : REFUSAL;
+    return answer ? verifyStructuredFacts(answer, facts) : REFUSAL;
   }
 
   async summary(facts: Facts): Promise<string> {
@@ -114,7 +184,7 @@ export class MockProvider implements LlmProvider {
       top ? `${top.batter} top-scored with ${top.runs} runs` : 'No batter has scored yet',
       bowler ? `${bowler.bowler} took ${bowler.wickets} wickets` : 'No wickets have fallen',
     ];
-    return guardAnswer(highlights.join(' | '), facts);
+    return verifyStructuredFacts(highlights.join(' | '), facts);
   }
 }
 
@@ -158,18 +228,17 @@ class OpenAiCompatibleProvider implements LlmProvider {
   }
 
   async moderate(text: string): Promise<ModerationResult> {
-    let verdict: string;
-    try {
-      verdict = await this.complete(
-        'You are a chat moderator for a cricket app. Reply with exactly ALLOW or BLOCK. ' +
-        'BLOCK only for abuse, hate speech, threats, harassment, or slurs. ' +
-        'Passionate support for a team is ALLOW. Reply with the single word only.',
-        JSON.stringify({ text })
-      );
-    } catch {
-      // Fail safe: a conservative local check still blocks obvious abuse.
-      return new MockProvider().moderate(text);
-    }
+    // Rules always run first; the provider handles nuance only when rules pass.
+    const rules = ruleModerate(text);
+    if (!rules.allowed) return rules;
+    const verdict = await this.complete(
+      'You are a chat moderator for a cricket app. Reply with exactly ALLOW or BLOCK. ' +
+      'BLOCK only for abuse, hate speech, threats, harassment, or slurs. ' +
+      'Passionate support for a team is ALLOW. Reply with the single word only.',
+      JSON.stringify({ text })
+    );
+    // Provider failure propagates to moderateWithPolicy, which applies the
+    // configured MODERATION_FAILURE_POLICY instead of silently guessing.
     return /BLOCK/i.test(verdict)
       ? { allowed: false, reason: 'Message violates community guidelines' }
       : { allowed: true };
@@ -182,7 +251,7 @@ class OpenAiCompatibleProvider implements LlmProvider {
       `If FACTS cannot answer the question, reply exactly: ${REFUSAL}`,
       `FACTS: ${JSON.stringify(facts)}\nQUESTION: ${question}`
     );
-    return guardAnswer(answer, facts);
+    return verifyStructuredFacts(answer, facts);
   }
 
   async summary(facts: Facts): Promise<string> {
@@ -191,7 +260,7 @@ class OpenAiCompatibleProvider implements LlmProvider {
       'Never invent a number or name not present in FACTS. Be factual and concise.',
       JSON.stringify(facts)
     );
-    return guardAnswer(text, facts);
+    return verifyStructuredFacts(text, facts);
   }
 }
 
