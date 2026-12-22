@@ -1,5 +1,6 @@
-# Optional: Redis turns the single-node bus into a cross-instance fan-out bus.
-# The app runs perfectly without it (in-process fan-out + local rate limits).
+# Local development helpers. The app runs without either service (SQLite + in-process bus).
+#   docker compose up -d                     -> Redis for pub/sub, Streams, leases
+#   docker compose --profile postgres up -d  -> also start PostgreSQL to test DB_DRIVER=postgres
 services:
   redis:
     image: redis:7-alpine
@@ -11,3 +12,23 @@ services:
       interval: 5s
       timeout: 2s
       retries: 10
+
+  postgres:
+    profiles: ["postgres"]
+    image: postgres:16-alpine
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: krikbuzz
+      POSTGRES_PASSWORD: krikbuzz-dev-password
+      POSTGRES_DB: krikbuzz
+    volumes:
+      - dev-pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U krikbuzz -d krikbuzz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  dev-pg-data:

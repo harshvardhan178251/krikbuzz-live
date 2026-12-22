@@ -4,12 +4,12 @@
 
 | Requirement | Target | How it is enforced |
 |---|---|---|
-| Live ball to every fan | < 1 s for 50 clients | In-process bus publish in the same tick; measured ~60–75 ms in `npm test`, ~0 ms in `npm run loadtest` |
-| No missed ball on reconnect | 100 % replay, ordered | `since` checkpoint + subscribe-before-replay + buffered live balls + seq dedup |
-| Correct scorecard | exact to the ball | Atomic seq + running totals stored on the ball row |
-| AI must not block feed | 0 ms on hot path | Outbox publish, then async bounded work queue for commentary |
-| AI must not invent stats | hard guardrail | Facts-only prompt + numeric post-check + refusal |
-|Always-on demo | ≥1 ball / 3 s forever | Singleton simulator with Redis leader lock |
+| Live ball to every fan | < 1 s for 50+ clients | In-process bus publish in the same tick; measured p99 9 / 7 / 7 ms at 50 / 100 / 200 clients |
+| No missed ball on reconnect | 100 % replay, ordered | `since` checkpoint + subscribe-before-replay + Redis Stream/cache/SQL replay + seq dedup |
+| Correct scorecard | exact to the ball | Atomic seq + per-ball running totals stored with separate batter/extra/legal/wicket fields |
+| AI must not block feed | 0 ms on hot path | Transactional outbox publish, then bounded async work queue for commentary |
+| AI must not invent stats | hard guardrail | SQL facts + strict prompt + numeric post-check + player–stat association check + refusal |
+| Always-on demo | ≥1 ball / 3 s forever | Fenced Redis leader lease, watchdog, persistent state restoration, auto-restart |
 
 ## 2. Architecture and one-ball data flow
 
@@ -17,11 +17,12 @@
 simulator /admin simulate
         │
         ▼
-BEGIN IMMEDIATE ──► seq = matches.ball_counter + 1
-        │           INSERT balls (runs_after, wickets_after, legal_after)
-        │           INSERT outbox(type='ball', payload=ball)
-   COMMIT ►────────► flushOutbox() ──► local fan-out ──► every /ws socket
-        │                              └──────────────► Redis channel ──► other instances
+withTransaction ──► seq = matches.ball_counter + 1
+ (BEGIN IMMEDIATE  │ INSERT balls (runs_after, wickets_after, legal_after, batter/extra splits)
+  or Postgres BEGIN) INSERT outbox(type='ball', payload=ball)
+   COMMIT ►────────► flushOutbox() ──► local fan-out ──► every /ws socket (bounded queue)
+        │                              ├──────────────► Redis channel ──► other instances
+        │                              └──────────────► Redis Stream (durable replay)
         └──────────► enqueueCommentary() ──► LLM worker ──► UPDATE commentary ──► commentary event
 ```
 
@@ -31,22 +32,22 @@ Predictions are settled in the same tick as the sixth legal ball; settlements pu
 
 | # | Concept | Where it appears | Drawback if used naively | How this system solves it |
 |---|---|---|---|---|
-| 1 | **Sequenced event log** | `balls.seq`, per-match counter in one transaction | Gaps/duplicates under concurrent writers break replay | `BEGIN IMMEDIATE` allocates seq, inserts ball and outbox atomically; `UNIQUE(match_id, seq)` is the backstop |
+| 1 | **Sequenced event log** | `balls.seq`, per-match counter in one transaction | Gaps/duplicates under concurrent writers break replay | Transactional seq allocation with ball + outbox insert; `UNIQUE(match_id, seq)` is the backstop; SQLite/Postgres dual driver |
 | 2 | **Transactional outbox** | `outbox` table, `flushOutbox()` | Publish after commit can be lost on crash → fans never see the ball | Event committed with the ball; immediate flush + 1 s retry timer; at-least-once is safe because clients dedup by seq |
 | 3 | **Idempotent replay** | `?since=`, `replay_complete`, client `lastSeq` | A retried event can render twice | Every ball carries an increasing integer seq; both server and client drop `seq <= lastSeen` |
 | 4 | **Subscribe-before-replay** | `ws.ts` registration order | A ball landing between the snapshot query and "going live" is lost | Register listener first, buffer live events, replay, send boundary marker, flush buffer |
-| 5 | **Pub/sub fan-out** | `bus.ts`, Redis channel per match | Single node dies at ~10k–50k sockets; direct peer calls create O(N²) traffic | Each instance publishes once; each fans out to its own clients; no session affinity needed |
-| 6 | **Load balancing + stateless sessions** | shared DB/Redis, no in-memory session state | Sticky sessions pin fans to a dying node | All replay state is external; any instance can serve any reconnect |
-| 7 | **Sliding-window rate limit** | Redis sorted sets in `ratelimit.ts` | Fixed windows allow a burst across the boundary; local limits diverge across instances | Redis-backed sliding window shared by all instances; in-process fallback for single node |
-| 8 | **Bulkhead / bounded queue** | `jobs.ts` concurrency 2, retries | A slow LLM would stall ball delivery or exhaust memory | Commentary is isolated from the hot path with a bounded queue and a deterministic fallback |
-| 9 | **Circuit breaker (degraded mode)** | LLM mock fallback on error/timeout | Third-party outage takes down chat or commentary | Commentary falls back to a local generator; moderation falls back to a conservative local classifier |
-| 10 | **Guardrails / grounded generation** | `facts` + `guardAnswer()` | LLM invents runs, wickets, or names | Model sees only DB-derived facts; numeric post-check refuses any number not in facts |
-| 11 | **Leader election** | Redis `krikbuzz:sim-leader` lock with TTL | Two instances both simulate → duplicate balls and double scoring | Short TTL lock renewed every 3 s; only the leader ticks |
-| 12 | **Backpressure / slow consumers** | `ws.send` guarded, heartbeat + terminate | One stalled socket blocks the fan-out loop | `send()` never throws into the loop; dead connections are terminated after a missed pong |
-| 13 | **Thundering herd protection** | Redis replay cache path + DB indexes | 100k reconnects stampede the database | Replay is an indexed range scan and cached envelopes exist on each instance; connections are stateless |
+| 5 | **Pub/sub + Streams fan-out** | `bus.ts`, Redis channel + capped Stream per match | Pub/Sub drops messages for disconnected subscribers; single node dies at ~10k–50k sockets | Each instance publishes once to its local clients and to a capped AOF Redis Stream; replay reads Stream → 5000-ball cache → paginated SQL; no session affinity |
+| 6 | **Load balancing + stateless sessions** | shared Postgres/Redis, no in-memory session state | Sticky sessions pin fans to a dying node | All replay state is external; any instance can serve any reconnect |
+| 7 | **Sliding-window rate limit** | Redis sorted sets in `ratelimit.ts` | Fixed windows allow a burst across the boundary; local limits diverge across instances | Redis-backed sliding window shared by all instances; in-process fallback for single node; separate POST-per-IP cap |
+| 8 | **Bulkhead / bounded queue** | `jobs.ts` concurrency 2, max depth 200, retries | A slow LLM would stall ball delivery or exhaust memory | Commentary is isolated from the hot path with a bounded queue and a deterministic fallback |
+| 9 | **Circuit breaker (degraded mode)** | LLM mock fallback + `MODERATION_FAILURE_POLICY` | Third-party outage takes down chat or commentary | Commentary falls back to a local generator; moderation runs rules first, then `rules-fallback` (flag) or `strict` (503) |
+| 10 | **Guardrails / grounded generation** | SQL `facts`, `playerStats`, `guardAnswer`, `verifyStructuredFacts` | LLM invents numbers or attaches a real stat to the wrong player | Model sees only innings-scoped SQL facts; numeric + player–stat association checks refuse unsupported claims |
+| 11 | **Leader leases + fencing** | Redis Lua lease `krikbuzz:sim-leader`, monotonic token | Two instances both simulate after a crash or expired lock | Only the holder of the current fencing token may bowl; verified each tick, atomically released on shutdown |
+| 12 | **Backpressure / slow consumers** | Bounded per-socket queue (64), 1 MB `bufferedAmount`, heartbeat | One stalled socket blocks fan-out or accumulates unbounded memory | Over-limit consumers are closed with code 1008 and counted in `/api/stats`; dead connections are terminated after a missed pong |
+| 13 | **Thundering herd protection** | Replay cache, `/snapshot`, pagination, randomized backoff | 100k reconnects stampede the database | Stream/cache serve replay without SQL; initial load is one snapshot call; client reconnect delay is jittered 0.7–1.3× |
 | 14 | **Read-your-writes scoreboard** | `runs_after` stored per ball | Recomputing by scan gives different answers to different clients | Each ball snapshot is stored atomically, so replay and live agree exactly |
-| 15 | **Least privilege / auth** | JWT, `requireAdmin`, seeded admin | Self-assigned admin or leaked hash | Signup always creates `fan`; admin is seeded; bcrypt hash never leaves the server |
-| 16 | **Defence in depth** | CSP, body cap, POST limit, moderation, WS payload cap | A single unchecked input path compromises the app | Independent controls at transport, HTTP, domain and AI layers |
+| 15 | **Least privilege / auth** | JWT, `requireAdmin`, optional seeded admin | Self-assigned admin or guessable public credentials | Signup always creates `fan`; admin is disabled by default in production; bcrypt hash never leaves the server |
+| 16 | **Defence in depth** | CSP, body cap, POST limit, hybrid moderation, WS payload cap | A single unchecked input path compromises the app | Independent controls at transport, HTTP, domain and AI layers |
 
 ## 4. Capacity model: what actually breaks first at 100,000 fans
 
@@ -54,9 +55,9 @@ Assume ~2 KB per ball frame, one ball every 3 s, and ~50 KB of kernel + heap sta
 
 - **Connections:** 100k × ~50 KB ≈ 5 GB just for socket state, plus file descriptors. A single Node process becomes unstable around 10k–50k connections. → **Fix:** 20+ instances behind an L4 balancer, no sticky sessions.
 - **Fan-out bandwidth:** 100k × 2 KB / 3 s ≈ 67 MB/s egress. This is the first *network* ceiling, not CPU. → **Fix:** regional instances, CDN/edge termination, and drop/limit consumers that cannot keep up.
-- **Reconnect storm:** 10 % of 100k reconnecting at once = 10k replay range scans. → **Fix:** per-instance replay cache, indexed `(match_id, seq)` queries, and jittered reconnect backoff in the client.
-- **AI cost:** 1 commentary + moderation per ball/event is fine at 3 s, but 100k Ask requests/min is not. → **Fix:** POST-only per-IP limit, bounded queue, cached answers for repeated questions, mock fallback.
-- **Database writes:** one insert per ball is trivially cheap; the writer is never the bottleneck. → **Fix:** keep writes single-writer (SQLite WAL) or move to Postgres with a single writer + read replicas.
+- **Reconnect storm:** 10 % of 100k reconnecting at once = 10k replay range scans. → **Fix:** Redis Stream + per-instance 5000-ball cache, `/snapshot` initial load, indexed `(match_id, seq)` queries, capped replay with pagination, and jittered reconnect backoff in the client.
+- **AI cost:** 1 commentary + moderation per ball/event is fine at 3 s, but 100k Ask requests/min is not. → **Fix:** POST-only per-IP limit, bounded queue (depth 200), rules-first moderation, cached answers for repeated questions, mock fallback.
+- **Database writes:** one insert per ball is trivially cheap; the writer is never the bottleneck. → **Fix:** PostgreSQL with a bounded pool (and optional PgBouncer / read replicas); SQLite WAL remains the single-node local default.
 
 **First thing to break:** per-process connection/FD/memory limits — before the database and before the LLM.
 
@@ -74,12 +75,13 @@ This is a deliberate CQRS-ish split: the write model is the ball/outbox tables; 
 | Failure | Effect | Recovery |
 |---|---|---|
 | Process crash after ball commit, before publish | Local fans miss one ball; outbox row stays unpublished | Retry timer publishes it; reconnect replay also fills the gap |
-| Redis down | Loses cross-instance fan-out and shared limits | Bus degrades to in-process fan-out; rate limiter falls back locally; simulator still runs |
-| LLM timeout | No instant commentary | Bounded queue retries, then deterministic mock line |
-| Client offline | UI shows last known score from localStorage | PWA service worker serves shell; WS reconnects with `since` and replays |
+| Redis down | Loses cross-instance fan-out, Streams and shared limits | Bus degrades to in-process fan-out + 5000-ball cache; rate limiter falls back locally; replay uses SQL; simulator still runs |
+| LLM timeout | No instant commentary; moderation degraded | Bounded queue retries then deterministic mock line; moderation uses rules first and applies `MODERATION_FAILURE_POLICY` |
+| Client offline | UI shows last known score from localStorage | PWA service worker serves shell; WS reconnects with jittered backoff and `since` replay |
 | Stale client checkpoint | Could skip all future balls | Server clamps `since` to the current last seq |
 | Duplicate delivery | Extra render | seq dedup on client and server |
-| Two simulators | Duplicate balls | Redis leader lock with TTL |
+| Two simulators / expired lease | Duplicate balls or double scoring | Fenced Lua leader lease + per-tick token check; `settlements` PK blocks duplicate points |
+| Slow consumer | Unbounded server memory | Bounded queue + `bufferedAmount` cap → close 1008, counted in `/api/stats` |
 | Innings ends repeatedly | Spam of `innings_end` events | Persisted `innings_summaries` marker; innings advances once |
 
 ## 7. Tradeoffs we consciously accepted

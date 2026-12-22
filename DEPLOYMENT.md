@@ -9,8 +9,9 @@ cd E:\krikbuzz-live
 npm ci
 npm run build          # TypeScript -> apps/api/dist
 set JWT_SECRET=<random 32+ char string>
-set ADMIN_PASSWORD=<strong password>
 set ADMIN_SEED_ENABLED=false             # no public admin login on a demo deployment
+# Only if ADMIN_SEED_ENABLED=true:
+# set ADMIN_PASSWORD=<strong password>
 set NODE_ENV=production
 set DB_DRIVER=postgres
 set DATABASE_URL=postgres://krikbuzz:<password>@127.0.0.1:5432/krikbuzz
@@ -18,7 +19,7 @@ set REDIS_URL=redis://127.0.0.1:6379
 npm run start:prod
 ```
 
-The app **refuses to start** in production with the development JWT secret or admin password. `GET /api/health` must return `{"status":"ok"}` before you route traffic.
+The app **refuses to start** in production with the development JWT secret, or with the default admin password when admin seeding is enabled. `GET /api/health` must return `{"status":"ok"}` before you route traffic.
 
 ## 2. Docker Compose (recommended)
 
@@ -71,7 +72,7 @@ Set `CORS_ORIGIN=https://live.example.com` when the UI is served from a differen
 | `DB_PATH` | `./data/krikbuzz.db` | SQLite file (local only, WAL) |
 | `DATABASE_URL` / `PG_POOL_MAX` | empty / `20` | Postgres connection string and pool size |
 | `MODERATION_FAILURE_POLICY` | `rules-fallback` | `strict` returns 503 when the AI moderator is unavailable |
-| `REDIS_URL` | empty | enables cross-instance pub/sub, shared rate limits, simulator leader election |
+| `REDIS_URL` | empty | enables cross-instance pub/sub, durable ball Streams, shared rate limits, fenced simulator leader leases |
 | `CORS_ORIGIN` | empty | comma-separated origins; empty = same-origin only in prod |
 | `API_RATE_LIMIT` | `300` | POST requests per IP per minute; GET reads are unlimited |
 | `SIMULATOR_ENABLED` / `SIM_INTERVAL_MS` | `true` / `2800` | demo ball cadence |
@@ -93,9 +94,9 @@ For production PostgreSQL, use `pg_dump -Fc` (or managed automated snapshots). R
 
 ## 6. Scaling horizontally
 
-1. Run two or more API containers behind an L4 load balancer. No sticky sessions are required: replay state is in SQLite/Redis, not in process memory.
-2. Point every instance at the same `REDIS_URL`. Each ball is published once to `krikbuzz:match:<id>` and fanned out by every instance to its own sockets.
-3. A Redis lock (`krikbuzz:sim-leader`) elects exactly one simulator, so the demo is never double-bowled.
+1. Run two or more API containers behind an L4 load balancer. No sticky sessions are required: replay state is in Postgres/Redis (and the per-instance cache), not in session memory.
+2. Point every instance at the same `REDIS_URL`. Each ball is published once to `krikbuzz:match:<id>`, appended to a capped Stream, and fanned out by every instance to its own sockets.
+3. A fenced Lua leader lease (`krikbuzz:sim-leader`, monotonic token in `krikbuzz:sim-epoch`) elects exactly one simulator; every tick verifies the token, so a crashed or expired lease cannot double-bowl.
 4. Production already points every instance at the same PostgreSQL database and Redis, so multi-host scale-out needs no code changes. Tune `PG_POOL_MAX` × instances against Postgres `max_connections` (or put PgBouncer in front).
 
 ## 7. Verification and observability
@@ -110,12 +111,12 @@ Log lines are prefixed `[bus]`, `[ai]`, `[sim]`, `[jobs]`, `[error]` so you can 
 
 ## 8. Security checklist
 
-- Strong `JWT_SECRET` and `ADMIN_PASSWORD` (enforced).
-- Argon2/bcrypt password hashing (bcryptjs, cost 10).
-- Server-side role checks on `/simulate`; admin is seeded, never self-assigned.
-- Security headers + CSP; no inline scripts; PWA service worker cached with `no-cache`.
-- Body limit, POST-per-IP rate limit, chat sliding-window limit, WebSocket payload cap.
-- AI moderation before chat is stored or broadcast; AI output numeric guardrails.
+- Strong `JWT_SECRET` required in production; `ADMIN_PASSWORD` enforced when admin seeding is enabled (disabled by default in production).
+- bcrypt password hashing (bcryptjs, cost 10); hashes never leave the server.
+- Server-side role checks on `/simulate`; admin is seeded only when explicitly enabled, never self-assigned.
+- Security headers + CSP; no inline scripts; service worker served with `no-cache`.
+- Body limit, POST-per-IP rate limit, chat sliding-window limit, WebSocket payload cap, slow-client eviction.
+- Hybrid (rules + AI) moderation before chat is stored or broadcast; numeric and player–stat association guardrails on AI answers.
 - Run behind TLS; never expose Redis or the SQLite file publicly.
 
 ## 9. Rollback

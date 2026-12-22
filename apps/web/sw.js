@@ -1,5 +1,5 @@
 /* Krikbuzz Live service worker: the scorecard shell works offline. */
-const CACHE = 'krikbuzz-shell-v1';
+const CACHE = 'krikbuzz-shell-v2';
 const SHELL = [
   '/', '/index.html', '/styles.css', '/app.js',
   '/manifest.webmanifest', '/icon.svg', '/offline.html',
