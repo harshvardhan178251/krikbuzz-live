@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import WebSocket from 'ws';
 
+process.env.LLM_PROVIDER = 'mock';
+process.env.LLM_KEY = ''; // deterministic tests regardless of .env
 process.env.DB_PATH = './data/cricket-test.db';
 process.env.JWT_SECRET = 'cricket-test-secret-01234567890123456789';
 process.env.ADMIN_SEED_ENABLED = 'true';

@@ -5,6 +5,8 @@ import path from 'node:path';
 import WebSocket from 'ws';
 
 // Fresh database so the suite is repeatable.
+process.env.LLM_PROVIDER = 'mock';
+process.env.LLM_KEY = ''; // deterministic tests regardless of .env
 process.env.DB_PATH = './data/contract-test.db';
 process.env.JWT_SECRET = 'contract-test-secret-please-change-me';
 const root = path.resolve(process.cwd(), '..', '..');

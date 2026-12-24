@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import WebSocket from 'ws';
 
+process.env.LLM_PROVIDER = 'mock';
+process.env.LLM_KEY = ''; // keep the deterministic test provider even when .env has a live key
 process.env.DB_PATH = './data/analytics-test.db';
 process.env.JWT_SECRET = 'analytics-test-secret-01234567890123456789';
 process.env.INNINGS_BALLS = '12';

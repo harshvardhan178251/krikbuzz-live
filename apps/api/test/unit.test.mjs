@@ -1,3 +1,6 @@
+process.env.LLM_PROVIDER = 'mock';
+process.env.LLM_KEY = '';
+
 import test from 'node:test';
 import assert from 'node:assert/strict';
 

@@ -240,7 +240,7 @@ Per-process connection/FD/memory limits (~10k–50k sockets per Node instance, ~
 
 ## Before judging
 
-1. **Real AI:** set `LLM_PROVIDER=openai-compatible`, `LLM_KEY` and `LLM_BASE_URL` (see `docs/AI_SETUP.md`), then confirm `/api/config` reports `"llmMode": "live"`. Without a key the grounded mock is used and reported as `"mock"`.
+1. **Real AI:** set `LLM_PROVIDER=openai-compatible`, `LLM_KEY` and `LLM_BASE_URL=https://openrouter.ai/api/v1` with `LLM_MODEL=openrouter/free` (see `docs/AI_SETUP.md`), then confirm `/api/config` reports `"llmMode": "live"`. Without a key the grounded mock is used and reported as `"mock"`; if the live provider rate-limits or times out, grounded deterministic fallback keeps every endpoint working.
 2. **Admin access for judges:** set `ADMIN_BOOTSTRAP_TOKEN=<secret>` on the host and call `POST /api/auth/admin-bootstrap` once to issue a controlled admin token. There is no public admin registration endpoint.
 3. **Hosted performance evidence:** run `BASE_URL=https://<your-host> npm run benchmark` and include the generated `docs/PERFORMANCE_REPORT.md`.
 

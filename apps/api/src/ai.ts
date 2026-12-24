@@ -229,7 +229,7 @@ export class MockProvider implements LlmProvider {
 class OpenAiCompatibleProvider implements LlmProvider {
   readonly name = 'openai-compatible';
 
-  private async complete(system: string, user: string): Promise<string> {
+  private async complete(system: string, user: string, attempt = 0): Promise<string> {
     const controller = new AbortSignalTimeout(config.llm.timeoutMs);
     const response = await fetch(`${config.llm.baseUrl.replace(/\/$/, '')}/chat/completions`, {
       method: 'POST',
@@ -240,7 +240,7 @@ class OpenAiCompatibleProvider implements LlmProvider {
       body: JSON.stringify({
         model: config.llm.model,
         temperature: 0.2,
-        max_tokens: 180,
+        max_tokens: 500, // reasoning models on OpenRouter free tier need headroom
         messages: [
           { role: 'system', content: system },
           { role: 'user', content: user },
@@ -248,19 +248,29 @@ class OpenAiCompatibleProvider implements LlmProvider {
       }),
       signal: controller.signal,
     });
+    if (response.status === 429 && attempt < 1) {
+      await new Promise((r) => setTimeout(r, 400 + Math.random() * 400));
+      return this.complete(system, user, attempt + 1);
+    }
     if (!response.ok) throw new Error(`LLM HTTP ${response.status}`);
     const json: any = await response.json();
     return String(json?.choices?.[0]?.message?.content ?? '').trim();
   }
 
   async commentary(ball: BallMessage, context?: CommentaryContext): Promise<string> {
-    const line = await this.complete(
-      'You are a cricket commentator. Write exactly ONE short, energetic line of commentary ' +
-      'that explains the significance of the delivery using ONLY the ball data and match context provided. ' +
-      'Never invent names, numbers, players, or events. Return only the sentence.',
-      JSON.stringify({ ball, context })
-    );
-    return guardAnswer(line, { ball, context }) || 'A ball goes by.';
+    try {
+      const line = await this.complete(
+        'You are a cricket commentator. Write exactly ONE short, energetic line of commentary ' +
+        'that explains the significance of the delivery using ONLY the ball data and match context provided. ' +
+        'Never invent names, numbers, players, or events. Return only the sentence.',
+        JSON.stringify({ ball, context })
+      );
+      const guarded = guardAnswer(line, { ball, context });
+      if (guarded !== REFUSAL) return guarded;
+    } catch (err) {
+      console.warn('[ai] commentary provider failed:', (err as Error).message);
+    }
+    return mock.commentary(ball, context);
   }
 
   async moderate(text: string): Promise<ModerationResult> {
@@ -273,30 +283,48 @@ class OpenAiCompatibleProvider implements LlmProvider {
       'Passionate support for a team is ALLOW. Reply with the single word only.',
       JSON.stringify({ text })
     );
-    // Provider failure propagates to moderateWithPolicy, which applies the
-    // configured MODERATION_FAILURE_POLICY instead of silently guessing.
+    // Blank/non-verdict output is treated as a provider failure so the
+    // configured MODERATION_FAILURE_POLICY applies.
+    if (!/ALLOW|BLOCK/i.test(verdict)) throw new Error('Moderation returned no verdict');
     return /BLOCK/i.test(verdict)
       ? { allowed: false, reason: 'Message violates community guidelines' }
       : { allowed: true };
   }
 
   async ask(question: string, facts: Facts): Promise<string> {
-    const answer = await this.complete(
-      `Answer the fan's question using ONLY the FACTS JSON below. Never invent, guess, estimate, ` +
-      `or calculate any number that is not explicitly present in FACTS. Be concise (one or two sentences). ` +
-      `If FACTS cannot answer the question, reply exactly: ${REFUSAL}`,
-      `FACTS: ${JSON.stringify(facts)}\nQUESTION: ${question}`
-    );
-    return verifyStructuredFacts(answer, facts);
+    try {
+      const answer = await this.complete(
+        `You are a cricket Match Analyst. Answer using ONLY the FACTS JSON below. ` +
+        `FACTS.derived contains precomputed, SQL-grounded metrics: winProbability, requiredRunRate, ` +
+        `momentum, batters[].strikeRate, bowlers[].economy, ballsRemaining, and scenario.twoWicketsLost. ` +
+        `Use those exact values when relevant. Never invent, guess, estimate or calculate any number ` +
+        `not explicitly present in FACTS. Attribute numbers only to the player they belong to. ` +
+        `Be concise (one or two sentences). If FACTS genuinely cannot answer, reply exactly: ${REFUSAL}`,
+        `FACTS: ${JSON.stringify(facts)}\nQUESTION: ${question}`
+      );
+      const guarded = verifyStructuredFacts(answer, facts);
+      if (guarded !== REFUSAL) return guarded;
+    } catch (err) {
+      console.warn('[ai] ask provider failed:', (err as Error).message);
+    }
+    // If the provider is unavailable, blank, or refuses a question the stored
+    // facts CAN answer, fall back to the deterministic SQL-grounded analyst.
+    return mock.ask(question, facts);
   }
 
   async summary(facts: Facts): Promise<string> {
-    const text = await this.complete(
-      'Write exactly THREE highlights separated by " | " using ONLY the FACTS JSON. ' +
-      'Never invent a number or name not present in FACTS. Be factual and concise.',
-      JSON.stringify(facts)
-    );
-    return verifyStructuredFacts(text, facts);
+    try {
+      const text = await this.complete(
+        'Write exactly THREE highlights separated by " | " using ONLY the FACTS JSON. ' +
+        'Never invent a number or name not present in FACTS. Be factual and concise.',
+        JSON.stringify(facts)
+      );
+      const guarded = verifyStructuredFacts(text, facts);
+      if (guarded !== REFUSAL) return guarded;
+    } catch (err) {
+      console.warn('[ai] summary provider failed:', (err as Error).message);
+    }
+    return mock.summary(facts);
   }
 }
 
@@ -312,6 +340,8 @@ class AbortSignalTimeout {
     this.signal = controller.signal;
   }
 }
+
+const mock = new MockProvider();
 
 let provider: LlmProvider | null = null;
 export function getLlm(): LlmProvider {

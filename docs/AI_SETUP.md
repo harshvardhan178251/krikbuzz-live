@@ -15,10 +15,13 @@ set LLM_MODEL=llama-3.3-70b-versatile
 
 ```bash
 set LLM_PROVIDER=openai-compatible
-set LLM_KEY=sk-or-...
+set LLM_KEY=sk-or-v1-...
 set LLM_BASE_URL=https://openrouter.ai/api/v1
-set LLM_MODEL=meta-llama/llama-3.3-70b-instruct
+set LLM_MODEL=openrouter/free          # free routing; or meta-llama/llama-3.3-70b-instruct
+set LLM_TIMEOUT_MS=15000
 ```
+
+`openrouter/free` routes to a free reasoning model; `LLM_TIMEOUT_MS=15000` and `max_tokens=500` give it headroom. On HTTP 429 the adapter retries once with jitter, then falls back to the grounded deterministic provider so no endpoint ever 500s. A live configured local `.env` is gitignored — never commit keys.
 
 ## Gemini (OpenAI-compatible endpoint)
 
