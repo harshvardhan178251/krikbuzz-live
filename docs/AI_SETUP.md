@@ -1,6 +1,6 @@
 # AI provider setup (for judging)
 
-Krikbuzz Live uses one `LlmProvider` adapter for commentary, "Ask the match", moderation and innings summaries. By default (no `LLM_KEY`) it runs a **deterministic grounded mock** so the app works offline. For judging, configure a real provider so `/api/config` reports `"llmMode": "live"`.
+Krikbuzz Live uses one `LlmProvider` adapter for context-aware commentary, "Ask the match" (Match Analyst), moderation and innings summaries. By default (no `LLM_KEY`) it runs a **deterministic grounded mock** so the app works offline. For judging, configure a real provider so `/api/config` reports `"llmMode": "live"`. Commentary, win probability, momentum and highlights are generated **once per ball**, cached and broadcast to all fans — never one model call per fan.
 
 ## Groq (recommended: fast, generous free tier)
 
@@ -42,9 +42,10 @@ curl http://localhost:3000/api/config
 
 ## Failure behaviour
 
-- **Commentary:** on timeout/error (`LLM_TIMEOUT_MS`, default 9 s), the bounded queue retries twice, then writes a deterministic ball-derived line. Ball delivery is never delayed.
+- **Commentary:** one bounded-queue job per ball receives the ball plus match context (target, required runs, balls left, phase). On timeout/error (`LLM_TIMEOUT_MS`, default 9 s), it retries twice then writes a deterministic ball-derived line. Ball delivery is never delayed.
 - **Moderation:** rules run first. If the AI provider fails, `MODERATION_FAILURE_POLICY=rules-fallback` (default) allows rule-clean messages with `isFlagged=true`; `strict` fails closed with HTTP 503. Test both policies before judging.
-- **Ask / summaries:** strict prompt + SQL-derived facts + numeric post-check + player–stat association check; unsupported claims return *"I don't have that data for this match."* Ask is rate-limited per user/IP (`AI_ASK_RATE_LIMIT`, default 20/min).
+- **Ask / Match Analyst / summaries:** strict prompt + SQL-derived facts (including `derived` metrics: strike rate, economy, required run rate, win probability, momentum, two-wicket what-if) + numeric post-check + player–stat association check; unsupported claims return *"I don't have that data for this match."* Ask is rate-limited per user/IP (`AI_ASK_RATE_LIMIT`, default 20/min).
+- **Win probability / momentum / highlights:** computed deterministically by `src/analytics.ts` from stored ball data, not by the LLM. The model is labelled `resource-logistic-v1`, not a trained ML model.
 
 ## Judge-facing admin access
 

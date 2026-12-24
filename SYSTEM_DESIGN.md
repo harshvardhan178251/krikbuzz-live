@@ -4,7 +4,7 @@
 
 | Requirement | Target | How it is enforced |
 |---|---|---|
-| Live ball to every fan | < 1 s for 50+ clients | In-process bus publish in the same tick; measured p99 9 / 7 / 7 ms at 50 / 100 / 200 clients |
+| Live ball to every fan | < 1 s for 50+ clients | In-process bus publish in the same tick; measured p99 9 / 9 / 8 ms at 50 / 100 / 200 clients (local loopback) |
 | No missed ball on reconnect | 100 % replay, ordered | `since` checkpoint + subscribe-before-replay + Redis Stream/cache/SQL replay + seq dedup |
 | Correct scorecard | exact to the ball | Atomic seq + per-ball running totals stored with separate batter/extra/legal/wicket fields |
 | AI must not block feed | 0 ms on hot path | Transactional outbox publish, then bounded async work queue for commentary |
@@ -106,7 +106,7 @@ This is a deliberate CQRS-ish split: the write model is the ball/outbox tables; 
 | 8 | Leader leases + fencing | Redis Lua compare-and-renew lease with monotonic fencing token (`INCR krikbuzz:sim-epoch`); each tick verifies the lease still belongs to this token before bowling; atomic release on shutdown. |
 | 9 | Hybrid moderation + failure policy | Rule-based regex always runs first, then AI classifier. `MODERATION_FAILURE_POLICY=rules-fallback` (flag & allow) or `strict` (503 fail-closed). |
 | 10 | Resilient commentary | Bounded queue (depth 200, concurrency 2, 2 retries) + deterministic mock fallback; zero LLM calls on the ball hot path. |
-| 11 | Explicit run distinctions | `runs` (total), `batter_runs`, `extra_runs`, `extra_type`, `is_legal`, `is_wicket`, `wicket_type` are separate persisted fields; unit tests verify extras never inflate legal balls or batter runs. |
+| 11 | Explicit run distinctions | `runs`, `batter_runs`, `extra_runs`, `extra_type`, `is_legal`, `is_delivery`, `is_wicket`, `wicket_type`, `bowler_wicket`, `bowler_runs`, `shot_x/y`, `pitch_x/y` are separate persisted fields; tests verify extras never inflate legal balls or batter runs. |
 | 12 | No public admin in prod | `ADMIN_SEED_ENABLED=false` by default in production; fail-fast on default `JWT_SECRET`/`ADMIN_PASSWORD`; admin password hashed with bcrypt. |
 | 13 | Progressive load testing | `npm run loadtest` ramps `STAGES=50,100,200` and reports p50/p95/p99, wall time, throughput and server heap/RSS from `/api/stats`. |
 | 14 | Restart recovery | Persistent seq/innings state, startup restoration log, watchdog on stalled ticks, `/api/stats` simulator health, Docker healthcheck + `restart: unless-stopped`. |

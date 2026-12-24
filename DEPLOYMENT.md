@@ -105,8 +105,9 @@ For production PostgreSQL, use `pg_dump -Fc` (or managed automated snapshots). R
 ## 7. Verification and observability
 
 - Liveness: `GET /api/health`
+- Prometheus metrics: `GET /metrics` (scrape with Prometheus/Grafana)
 - Runtime state: `GET /api/stats` (uptime, DB driver, Redis status, simulator lease/health/watchdog, socket and slow-client counts, AI queue depth, outbox backlog, heap/RSS memory)
-- Contract suite: `npm test` (23 tests)
+- Contract, cricket and analytics suite: `npm test` (42 tests)
 - Progressive fan-out SLA: `npm run loadtest` (`STAGES=50,100,200`, reports p50/p95/p99 latency, throughput and memory)
 - Container healthcheck uses `/api/health` and `restart: unless-stopped` provides automatic restart; on boot the simulator logs the restored `seq` from persistent storage.
 

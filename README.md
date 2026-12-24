@@ -1,6 +1,6 @@
 # Krikbuzz Live
 
-A real-time cricket match centre built to stay open through an entire match: live scoreboard, ball-by-ball feed with AI commentary, over predictions and leaderboard, fan chat with hybrid AI moderation, and "Ask the match" grounded strictly in stored data. A built-in simulator keeps an always-live demo match (`demo`) bowling forever.
+A real-time cricket match centre built to stay open through an entire match: live scoreboard, ball-by-ball feed with context-aware AI commentary, win probability, momentum, wagon wheel and pitch map, over predictions and leaderboard, fan chat with hybrid AI moderation, automatic highlights, and an "Ask the match" Match Analyst grounded strictly in stored data. A built-in simulator runs a complete demo match (`demo`) on a loop — innings break, target chase, result, then a new cycle forever.
 
 One Fastify process serves the REST API, the WebSocket hub, and a mobile-first installable PWA on a single port. **Local development needs zero infrastructure** (Node 24 built-in SQLite WAL); **production uses PostgreSQL for concurrent writes plus Redis** for cross-instance pub/sub, durable ball streams, shared rate limits, and leader leases.
 
@@ -49,6 +49,7 @@ Copy `.env.example` to `.env` to customise the port, JWT secret, LLM provider, D
   │  ├─ bus            in-process fan-out + 5000-ball cache   │
   │  ├─ simulator      demo ball every 2.8s, fenced lease     │
   │  ├─ outbox         committed ball events, retried         │
+  │  ├─ analytics      once per ball: win prob/momentum/highlights │
   │  └─ AI work queue  bounded, concurrency 2, fallback       │
   └───────┬───────────────────────┬───────────────────────────┘
           │ async QueryClient     │ optional REDIS_URL
@@ -98,8 +99,8 @@ All responses are JSON. Protected routes use `Authorization: Bearer <token>`; th
 | GET | `/api/matches/:id/wagon-wheel` | — | batter shot coordinates |
 | GET | `/api/matches/:id/pitch-map` | — | delivery landing coordinates |
 | GET | `/metrics` | — | Prometheus text counters and gauges |
-| POST | `/api/matches/:id/simulate` | **admin** | force one ball; optional `{runs,wicket,extra}` |
-| GET | `/api/config` | — | demo match id, LLM name, moderation policy, chat limits |
+| POST | `/api/matches/:id/simulate` | **admin** | force one ball; optional `{runs,batterRuns,wicket,wicketType,extra}` where extra is `wide\|noball\|bye\|legbye\|penalty\|overthrow` |
+| GET | `/api/config` | — | demo match id, LLM name and `llmMode`, moderation policy, rate limits |
 | GET | `/api/stats` | — | uptime, DB driver, Redis, simulator health/watchdog, sockets, AI queue, outbox, memory |
 | WS | `/ws?matchId=<id>&since=<seq>&token=<jwt>` | optional | server-push stream |
 
@@ -153,11 +154,11 @@ Four layers:
 3. **Numeric post-check:** `guardAnswer()` rejects any number not literally present in the facts.
 4. **Association check:** `verifyStructuredFacts()` verifies that numbers attributed to a named player in a clause belong to *that player's* SQL-derived metrics — "Kohli scored 42" is refused when 42 belongs to Rohit, even though 42 appears in the facts.
 
-Commentary is generated from a single ball object only and passes the same guard. On provider failure a deterministic mock supplies the line, so the feed never waits.
+Commentary is generated from one ball plus match context only (never free-form stats) and passes the same guard. On provider failure a deterministic mock supplies the line, so the feed never waits.
 
 ### 4. Predictions
 
-`src/prediction.ts` is pure and unit-tested: with `L` legal balls, `activeOver = floor(L/6) + 1`; **the first delivery of an over (including a wide or no-ball) locks it**, so `openOver = activeOver + 1` once `deliveriesInActiveOver > 0`, otherwise `activeOver`. `insertPredictionAtomic()` performs the window check, duplicate check and insert inside **one database transaction**, so a prediction cannot race with the first delivery of the over; a `UNIQUE(match,cycle,user,innings,over)` constraint is the final backstop and 409 is returned for duplicates or locked overs. On the sixth legal ball, **all** runs in the over (including extras) are summed and picks are scored **10** (exact), **3** (adjacent bucket), **0** (otherwise). A `settlements` primary key `(match_id, innings, over)` makes scoring idempotent under retries or concurrent processes. The leaderboard is a SQL `SUM(points)` pushed to clients after settlement.
+`src/prediction.ts` is pure and unit-tested: with `L` legal balls, `activeOver = floor(L/6) + 1`; **the first delivery of an over (including a wide or no-ball) locks it**, so `openOver = activeOver + 1` once `deliveriesInActiveOver > 0`, otherwise `activeOver`. `insertPredictionAtomic()` performs the window check, duplicate check and insert inside **one database transaction**, so a prediction cannot race with the first delivery of the over; a `UNIQUE(match,cycle,user,innings,over)` constraint is the final backstop and 409 is returned for duplicates or locked overs. On the sixth legal ball, **all** runs in the over (including extras) are summed and picks are scored **10** (exact), **3** (adjacent bucket), **0** (otherwise). A `settlements` primary key `(match_id, cycle, innings, over)` makes scoring idempotent under retries or concurrent processes. The leaderboard is a SQL `SUM(points)` pushed to clients after settlement.
 
 ### 5. Chat
 
@@ -175,7 +176,7 @@ Each socket has a bounded outbound queue (64 messages) and a 1 MB `bufferedAmoun
 
 ---
 
-### 7. Match insights (computed once per ball)
+### 8. Match insights (computed once per ball)
 
 `src/analytics.ts` computes three signals from **stored ball data only**, once per ball in `analyticsService.refreshAnalytics()`, caches the result, and broadcasts it to every fan (`win_probability`, `momentum`, `highlights` WS events). No fan triggers an individual model call:
 
@@ -185,7 +186,7 @@ Each socket has a bounded outbound queue (64 messages) and a 1 MB `bufferedAmoun
 
 The Insights tab also renders an interactive **wagon wheel** and **bowling pitch map** from per-delivery coordinates stored in the ball row.
 
-### 8. Advanced "Ask the Match" (Match Analyst)
+### 9. Advanced "Ask the Match" (Match Analyst)
 
 `Ask` now receives SQL-derived `derived` metrics (strike rate, economy, required run rate, win probability, momentum, and a deterministic *what-if* for losing two extra wickets). It answers questions such as "What is the win probability?", "What is the required run rate?", "Which bowler has the best economy?", "Which batter has the best strike rate?", "What is the momentum?" and "What happens if India loses two wickets?" — still under the numeric and player–stat association guardrails, and still refusing unanswerable questions.
 
@@ -220,7 +221,7 @@ Production deployment (Docker + Postgres + Redis + TLS) is in `DEPLOYMENT.md`.
 - **Cricket edge cases (`cricket.test.mjs`):** first-ball wide and no-ball, 6 legal + 2 wides, run out on a no-ball, boundary + overthrow, byes/leg-byes/penalty/retired-out, team vs bowler wickets, 10-wicket and over-limit innings endings, innings break/target/win/tie/new cycle, concurrent prediction submissions and prediction-vs-delivery race, **>2000-ball replay ordering**, AI provider outage fallback, both moderation failure policies, Ask quota.
 - **Analytics (`analytics.test.mjs`):** win probability bounds and situation sensitivity, momentum and highlights, cached once-per-ball WS events, grounded analyst answers (win probability, required RR, economy, strike rate, momentum, what-if scenario), context-aware chase commentary, wagon-wheel/pitch-map coordinates, Prometheus `/metrics`.
 
-`npm run loadtest` ramps progressive stages (`STAGES=50,100,200`) and reports p50/p95/p99 delivery latency, throughput and server memory. Local loopback measurements: **p99 9 / 7 / 7 ms**, 0 slow clients closed, RSS 76 → 108 MiB. `npm run benchmark` writes `docs/PERFORMANCE_REPORT.md` with OS/Node/network metadata; run it with `BASE_URL=https://<your-host>` against the deployed link before judging. **The 100,000-fan figure is an architectural capacity target, not a measured benchmark.**
+`npm run loadtest` ramps progressive stages (`STAGES=50,100,200`) and reports p50/p95/p99 delivery latency, throughput and server memory. Local loopback measurements (see `docs/PERFORMANCE_REPORT.md`): **p99 9 / 9 / 8 ms**, 0 slow clients closed, RSS 70 → 81 MiB. `npm run benchmark` writes `docs/PERFORMANCE_REPORT.md` with OS/Node/network metadata; run it with `BASE_URL=https://<your-host>` against the deployed link before judging. **The 100,000-fan figure is an architectural capacity target, not a measured benchmark.**
 
 ---
 
@@ -230,7 +231,7 @@ Production deployment (Docker + Postgres + Redis + TLS) is in `DEPLOYMENT.md`.
 The client stores its last `seq` and reconnects with `?since=<seq>`. The server subscribes to the bus *before* taking the replay snapshot and buffers live balls received during replay. It replays `seq > since` in ascending order from Redis Streams → cache → SQL, sends `replay_complete`, then flushes the buffered balls while skipping anything already replayed. Both sides dedup by `seq`. No gap, no reorder, no double.
 
 **Q: How do you stop the AI inventing stats?**
-The model only receives SQL-derived facts for one innings, plus a strict "use only these facts / refuse otherwise" prompt. A numeric post-check rejects any number not in the facts, and a clause-level association check verifies that a number attributed to a player actually belongs to that player's metrics. Commentary is restricted to one ball's fields and runs in a worker so it cannot delay the live feed.
+The model only receives SQL-derived facts for one innings, plus a strict "use only these facts / refuse otherwise" prompt. A numeric post-check rejects any number not in the facts, and a clause-level association check verifies that a number attributed to a player actually belongs to that player's metrics. Commentary is restricted to one ball plus match context and runs in a worker so it cannot delay the live feed.
 
 **Q: What breaks first at 100,000 fans?**
 Per-process connection/FD/memory limits (~10k–50k sockets per Node instance, ~5 GB of socket state at 100k), before the database or the LLM. Then outbound bandwidth for fan-out, then reconnect storms and LLM rate limits. That is a **capacity model**, not a measured 100k-fan run. Every mitigation is implemented here: multiple stateless instances behind a load balancer with Redis pub/sub + Streams, replay cache and `/snapshot`, bounded queues with slow-client dropping, randomized client backoff, idempotent settlements, leader leases with fencing, and a deterministic AI fallback. Postgres handles the production write load. See `SYSTEM_DESIGN.md` for the model and `docs/PERFORMANCE_REPORT.md` for measured evidence.
@@ -249,6 +250,9 @@ Per-process connection/FD/memory limits (~10k–50k sockets per Node instance, ~
 - **Wicket toasts** pushed over the socket.
 - **Voice "Ask the match"** via the Web Speech API where supported.
 - **AI innings summary** with three highlights when an innings ends (G2).
+- **Win probability, momentum tracker, automatic highlights and Insights tab** (computed once per ball and broadcast).
+- **Interactive wagon wheel and bowling pitch map** from stored delivery coordinates.
+- **Prometheus `/metrics`** endpoint for monitoring.
 
 ## UX & accessibility
 
