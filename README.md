@@ -30,7 +30,7 @@ npm run benchmark # loadtest + reproducible performance report with environment 
 | admin | `admin@krikbuzz.local` | `admin123` |
 | fan | `fan1@krikbuzz.local` | `fan123` |
 
-Copy `.env.example` to `.env` to customise the port, JWT secret, LLM provider, DB driver, moderation failure policy, or enable Redis.
+Copy `.env.example` to `.env` to customise the port, JWT secret, LLM provider, DB driver, moderation failure policy, or enable Redis. `.env` is gitignored — never commit API keys. The local `.env` is configured with **OpenRouter (live AI)** via `LLM_PROVIDER=openai-compatible`, `LLM_BASE_URL=https://openrouter.ai/api/v1` and `LLM_MODEL=openrouter/free`; confirm with `GET /api/config` → `"llmMode": "live"`. See `docs/AI_SETUP.md` for Groq/OpenRouter/Gemini setup and judge admin bootstrap.
 
 **Further docs:** `DEPLOYMENT.md` (Docker, Postgres, TLS proxy, backups, env reference) · `SYSTEM_DESIGN.md` (design concepts, drawbacks and mitigations, capacity model, failure matrix) · `docs/AI_SETUP.md` (real LLM provider + judge admin bootstrap) · `docs/PERFORMANCE_REPORT.md` (generated benchmark evidence).
 
@@ -60,8 +60,8 @@ Copy `.env.example` to `.env` to customise the port, JWT secret, LLM provider, D
   │ users/balls/      │   └──────────────────────────────────┘
   │ predictions/      │
   │ settlements/chat/ │   ┌──────────────────────────────────┐
-  │ outbox/summaries  │   │ LLM: mock (default) or any       │
-  └───────────────────┘   │ OpenAI-compatible provider       │
+  │ outbox/summaries  │   │ LLM: OpenRouter live (env) or    │
+  └───────────────────┘   │ grounded deterministic fallback  │
                           └──────────────────────────────────┘
 ```
 
@@ -154,7 +154,7 @@ Four layers:
 3. **Numeric post-check:** `guardAnswer()` rejects any number not literally present in the facts.
 4. **Association check:** `verifyStructuredFacts()` verifies that numbers attributed to a named player in a clause belong to *that player's* SQL-derived metrics — "Kohli scored 42" is refused when 42 belongs to Rohit, even though 42 appears in the facts.
 
-Commentary is generated from one ball plus match context only (never free-form stats) and passes the same guard. On provider failure a deterministic mock supplies the line, so the feed never waits.
+Commentary is generated from one ball plus match context only (never free-form stats) and passes the same guard. With a live provider configured (currently OpenRouter `openrouter/free`), the REST adapter uses `max_tokens=500` for reasoning models, retries once with jitter on HTTP 429, and falls back to a deterministic grounded provider on timeout, blank output or refusal — so the feed never waits and no endpoint 500s.
 
 ### 4. Predictions
 
@@ -168,7 +168,7 @@ Bearer auth, Redis sliding-window rate limit of 5 messages per 10 s per user+mat
 
 ### 6. AI commentary and summaries off the hot path
 
-The ball is committed, published through the outbox and fanned out immediately. **One** commentary job is generated per ball (never once per fan), stored in `balls.commentary`, cached with the ball, and broadcast as a single `commentary` message to everyone. A bounded work queue (depth 200, concurrency 2, 2 retries) calls the provider with ball data plus match context (target, required runs, balls left, phase) so the line explains the significance of the delivery. With no `LLM_KEY` a deterministic grounded mock runs; with a key any OpenAI-compatible endpoint (Groq, OpenRouter, Gemini-compatible) is used. At an innings end, an AI highlights summary is queued and published (G2).
+The ball is committed, published through the outbox and fanned out immediately. **One** commentary job is generated per ball (never once per fan), stored in `balls.commentary`, cached with the ball, and broadcast as a single `commentary` message to everyone. A bounded work queue (depth 200, concurrency 2, 2 retries) calls the provider with ball data plus match context (target, required runs, balls left, phase) so the line explains the significance of the delivery. With no `LLM_KEY` the deterministic grounded mock runs; with a key any OpenAI-compatible REST endpoint (currently OpenRouter `openrouter/free`; also Groq, OpenRouter paid models or Gemini-compatible) is used, with graceful fallback on provider errors. At an innings end, an AI highlights summary is queued and published (G2).
 
 ### 7. Slow clients and reconnect storms
 
@@ -188,7 +188,7 @@ The Insights tab also renders an interactive **wagon wheel** and **bowling pitch
 
 ### 9. Advanced "Ask the Match" (Match Analyst)
 
-`Ask` now receives SQL-derived `derived` metrics (strike rate, economy, required run rate, win probability, momentum, and a deterministic *what-if* for losing two extra wickets). It answers questions such as "What is the win probability?", "What is the required run rate?", "Which bowler has the best economy?", "Which batter has the best strike rate?", "What is the momentum?" and "What happens if India loses two wickets?" — still under the numeric and player–stat association guardrails, and still refusing unanswerable questions.
+`Ask` now receives SQL-derived `derived` metrics (strike rate, economy, required run rate, win probability, momentum, and a deterministic *what-if* for losing two extra wickets). The live provider's system prompt names those exact fields; if the provider is unavailable, blank or over-refuses, a deterministic SQL-grounded analyst answers instead. It handles "What is the win probability?", "What is the required run rate?", "Which bowler has the best economy?", "Which batter has the best strike rate?", "What is the momentum?" and "What happens if India loses two wickets?" — under numeric and player–stat association guardrails, still refusing unanswerable questions.
 
 ---
 
@@ -214,7 +214,7 @@ Production deployment (Docker + Postgres + Redis + TLS) is in `DEPLOYMENT.md`.
 
 ## Tests and performance
 
-`npm test` runs **42 tests** with Node's built-in test runner:
+`npm test` runs **42 tests** with Node's built-in test runner (all test files pin `LLM_KEY=''` so the suite is deterministic and offline even when `.env` has a live key):
 
 - **Unit:** bucket boundaries, 10/3/0 scoring, first-delivery prediction locking, legal-ball overs and run rate, zero-legal-ball run rate, numeric guardrail, player–stat association guard, rule-based moderation, commentary grounding, chat rate limiter.
 - **Contract:** health, signup/login/roles, admin-only simulate, sequenced balls and `since` replay, WebSocket replay order + live delivery, **50 clients receive one ball in <1 s**, prediction lock (including a wide), duplicate prevention and exact scoring, idempotent settlement, snapshot/pagination, outbox drained, chat 429/422/realtime, grounded Ask + refusal, static PWA served.
@@ -240,7 +240,7 @@ Per-process connection/FD/memory limits (~10k–50k sockets per Node instance, ~
 
 ## Before judging
 
-1. **Real AI:** set `LLM_PROVIDER=openai-compatible`, `LLM_KEY` and `LLM_BASE_URL=https://openrouter.ai/api/v1` with `LLM_MODEL=openrouter/free` (see `docs/AI_SETUP.md`), then confirm `/api/config` reports `"llmMode": "live"`. Without a key the grounded mock is used and reported as `"mock"`; if the live provider rate-limits or times out, grounded deterministic fallback keeps every endpoint working.
+1. **Real AI is active locally:** `GET /api/config` reports `"llm": "openai-compatible", "llmMode": "live"` via gitignored `.env` using OpenRouter `openrouter/free`. For a fresh deployment set `LLM_PROVIDER=openai-compatible`, `LLM_KEY`, `LLM_BASE_URL` and `LLM_MODEL` (see `docs/AI_SETUP.md`). Without a key the app reports `"mock"`; on rate limits/timeouts it falls back to grounded deterministic answers. Rotate any key shared in chat before publishing a repo.
 2. **Admin access for judges:** set `ADMIN_BOOTSTRAP_TOKEN=<secret>` on the host and call `POST /api/auth/admin-bootstrap` once to issue a controlled admin token. There is no public admin registration endpoint.
 3. **Hosted performance evidence:** run `BASE_URL=https://<your-host> npm run benchmark` and include the generated `docs/PERFORMANCE_REPORT.md`.
 
