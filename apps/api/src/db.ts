@@ -58,6 +58,10 @@ CREATE TABLE IF NOT EXISTS balls (
   wicket_type TEXT,
   bowler_wicket BIGINT NOT NULL DEFAULT 0,
   bowler_runs BIGINT NOT NULL DEFAULT 0,
+  shot_x BIGINT,
+  shot_y BIGINT,
+  pitch_x BIGINT,
+  pitch_y BIGINT,
   commentary TEXT,
   runs_after BIGINT NOT NULL,
   wickets_after BIGINT NOT NULL,
@@ -152,6 +156,10 @@ async function migrate(): Promise<void> {
   await add('predictions', 'cycle', 'BIGINT NOT NULL DEFAULT 1');
   await add('settlements', 'cycle', 'BIGINT NOT NULL DEFAULT 1');
   await add('innings_summaries', 'cycle', 'BIGINT NOT NULL DEFAULT 1');
+  await add('balls', 'shot_x', 'BIGINT');
+  await add('balls', 'shot_y', 'BIGINT');
+  await add('balls', 'pitch_x', 'BIGINT');
+  await add('balls', 'pitch_y', 'BIGINT');
 }
 
 /** Diagnostic/test helper for raw DML against the active driver. */
@@ -194,6 +202,10 @@ export function toBallMessage(row: any): BallMessage {
     isWicket: !!row.is_wicket,
     wicketType: (row.wicket_type ?? null) as WicketType,
     bowlerWicket: !!row.bowler_wicket, bowlerRuns: Number(row.bowler_runs ?? row.runs),
+    shot: row.shot_x === null || row.shot_x === undefined ? null
+      : { x: Number(row.shot_x), y: Number(row.shot_y) },
+    pitch: row.pitch_x === null || row.pitch_x === undefined ? null
+      : { x: Number(row.pitch_x), y: Number(row.pitch_y) },
     commentary: row.commentary ?? null, createdAt: Number(row.created_at), scoreboard,
   };
 }
@@ -290,6 +302,8 @@ export type BallInput = {
   runs: number; batterRuns: number; extraRuns: number; extraType: ExtraType;
   isLegal: boolean; isDelivery: boolean; isWicket: boolean; wicketType: WicketType;
   bowlerWicket: boolean; bowlerRuns: number;
+  shot: { x: number; y: number } | null;
+  pitch: { x: number; y: number } | null;
 };
 
 /** Atomic UPDATE ... RETURNING gives distinct seqs under concurrent Postgres writers. */
@@ -317,13 +331,14 @@ export async function insertBall(matchId: string, input: BallInput): Promise<Bal
 
         await tx.execute(`INSERT INTO balls
           (id,match_id,seq,cycle,innings,over_no,ball_in_over,batter,bowler,runs,batter_runs,extra_runs,extra_type,
-           is_legal,is_delivery,is_wicket,wicket_type,bowler_wicket,bowler_runs,commentary,
+           is_legal,is_delivery,is_wicket,wicket_type,bowler_wicket,bowler_runs,shot_x,shot_y,pitch_x,pitch_y,commentary,
            runs_after,wickets_after,legal_after,created_at)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?)`, [
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?)`, [
           id, matchId, seq, input.cycle, input.innings, input.over, input.ballInOver,
           input.batter, input.bowler, input.runs, input.batterRuns, input.extraRuns, input.extraType,
           input.isLegal ? 1 : 0, input.isDelivery ? 1 : 0, input.isWicket ? 1 : 0, input.wicketType,
           input.bowlerWicket ? 1 : 0, input.bowlerRuns,
+          input.shot?.x ?? null, input.shot?.y ?? null, input.pitch?.x ?? null, input.pitch?.y ?? null,
           runsAfter, wicketsAfter, legalAfter, Date.now(),
         ]);
         const row = (await tx.one('SELECT * FROM balls WHERE match_id=? AND seq=?', [matchId, seq]))!;

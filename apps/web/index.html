@@ -57,6 +57,7 @@
       <button class="tab" data-tab="predict" type="button" aria-selected="false"><span aria-hidden="true">🎯</span> Predict</button>
       <button class="tab" data-tab="chat" type="button" aria-selected="false"><span aria-hidden="true">💬</span> Fan chat</button>
       <button class="tab" data-tab="ask" type="button" aria-selected="false"><span aria-hidden="true">✨</span> Ask</button>
+      <button class="tab" data-tab="insights" type="button" aria-selected="false"><span aria-hidden="true">📈</span> Insights</button>
       <button class="tab" data-tab="board" type="button" aria-selected="false"><span aria-hidden="true">🏆</span> Board</button>
     </nav>
 
@@ -138,10 +139,55 @@
             <button type="button" data-q="What is the run rate?">What is the run rate?</button>
             <button type="button" data-q="How many wickets have fallen?">How many wickets?</button>
             <button type="button" data-q="How many sixes have been hit?">How many sixes?</button>
+            <button type="button" data-q="What is the win probability?">Who will win?</button>
+            <button type="button" data-q="What is the required run rate?">Required run rate?</button>
+            <button type="button" data-q="Which bowler has the best economy?">Best economy?</button>
+            <button type="button" data-q="What happens if India loses two wickets?">What if 2 wickets fall?</button>
+            <button type="button" data-q="Which batter has the best strike rate?">Best strike rate?</button>
           </div>
           <div id="ask-answer" class="answer" aria-live="polite"></div>
         </div>
         <p class="fine-print">Answers come from stored match data. If the data cannot answer, the app says so — it never guesses.</p>
+      </section>
+
+      <!-- -------------------------------- insights --------------------------- -->
+      <section class="panel" id="panel-insights" aria-labelledby="insights-heading" hidden>
+        <div class="panel-head">
+          <h2 id="insights-heading">Match insights</h2>
+          <span class="hint">Computed once per ball · broadcast to all</span>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Win probability</h3><span class="hint" id="wp-model">—</span></div>
+          <div class="wp-labels">
+            <strong id="wp-team-a">India</strong><strong id="wp-pct-a">—</strong>
+            <strong id="wp-team-b">Australia</strong><strong id="wp-pct-b">—</strong>
+          </div>
+          <svg id="wp-bar" class="wp-bar" viewBox="0 0 100 14" preserveAspectRatio="none" role="img" aria-label="Win probability split">
+            <rect id="wp-fill-a" x="0" y="0" width="50" height="14" fill="#c9ff3d"></rect>
+            <rect id="wp-fill-b" x="50" y="0" width="50" height="14" fill="#7aa7e8"></rect>
+          </svg>
+          <p class="fine-print" id="wp-factors">Waiting for the first ball…</p>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Match momentum</h3><span class="hint" id="momentum-label">—</span></div>
+          <svg id="momentum-chart" class="momentum-chart" viewBox="0 0 300 72" role="img" aria-label="Momentum trend"></svg>
+          <p class="fine-print" id="momentum-detail">Rolling 12 deliveries · wickets, boundaries and run rate</p>
+        </div>
+        <div class="visual-grid">
+          <div class="card">
+            <div class="card-head"><h3>Wagon wheel</h3><span class="hint">Batting shots</span></div>
+            <svg id="wagon-wheel" class="field-svg" viewBox="-110 -110 220 220" role="img" aria-label="Wagon wheel of batting shots"></svg>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Pitch map</h3><span class="hint">Delivery landing</span></div>
+            <svg id="pitch-map" class="field-svg" viewBox="-60 -70 120 140" role="img" aria-label="Pitch map of deliveries"></svg>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Automatic highlights</h3></div>
+          <ul id="highlights" class="highlights"></ul>
+          <div id="highlights-empty" class="empty" hidden><p>No highlights yet.</p></div>
+        </div>
       </section>
 
       <!-- ------------------------------ leaderboard --------------------------- -->

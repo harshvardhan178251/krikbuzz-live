@@ -129,6 +129,18 @@ This is a deliberate CQRS-ish split: the write model is the ball/outbox tables; 
 | Risk | Judge admin access | `ADMIN_BOOTSTRAP_TOKEN` + `POST /api/auth/admin-bootstrap` gives controlled admin credentials; no public admin signup |
 | Risk | Performance claims | `npm run benchmark` writes environment-labelled local or hosted evidence; 100k-fan figure explicitly marked as an architectural target |
 
+## 7d. Differentiators added (analytics, visuals, observability)
+
+| Feature | Design | Honest caveat |
+|---|---|---|
+| Win probability | `resource-logistic-v1`: logistic function of runs, wickets, balls left, target and required RR; computed **once per ball**, cached and broadcast as `win_probability` | Transparent heuristic from live data, **not** a trained model on fabricated historical T20/ODI data |
+| Momentum | Rolling 12-delivery RR vs innings baseline + boundaries, dots and wickets; -100…+100 score and sparkline series | Descriptive, not predictive |
+| Match Analyst | SQL-derived `derived` metrics (strike rate, economy, required RR, win probability, momentum, two-wicket what-if) added to grounded facts; numeric + association guardrails still enforced | What-if is a deterministic recomputation from current stored state |
+| Context-aware commentary | One commentary job per ball with ball data + match context; cached in `balls.commentary` and broadcast once to every fan | Never one LLM call per fan |
+| Automatic highlights | Event-derived wickets, boundary streaks, milestones and momentum swings | Stored events only |
+| Wagon wheel & pitch map | Per-delivery `shot_x/shot_y` and `pitch_x/pitch_y` stored on the ball row and rendered as SVG | Simulated coordinates for the demo feed, not real ball-tracking data |
+| Prometheus `/metrics` | Counter + gauge exposition with queue depth, slow clients, outbox backlog, analytics watermark, memory | Lightweight built-in instrumentation; swap in OpenTelemetry + Grafana for multi-service production |
+
 ## 8. Next order of magnitude
 
 At ~1M concurrent fans: shard the pub/sub bus by `matchId` across regional clusters, replace SQLite with Postgres + read replicas, move replay to a Redis stream per match with a bounded retention window, push commentary through a durable external queue (Kafka/SQS), and terminate WebSocket connections at the edge so ball frames travel the shortest path to fans.

@@ -68,6 +68,8 @@ export type BallMessage = {
   wicketType: string | null;
   bowlerWicket: boolean;
   bowlerRuns: number;
+  shot: { x: number; y: number } | null;
+  pitch: { x: number; y: number } | null;
   commentary: string | null;
   createdAt: number;
   scoreboard: Scoreboard;

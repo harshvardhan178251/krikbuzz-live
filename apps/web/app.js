@@ -21,6 +21,9 @@
     chat: [],
     predictionState: null,
     tab: localStorage.getItem(LS.tab) || 'feed',
+    winProbability: null,
+    momentum: null,
+    highlights: [],
     ws: null,
     reconnectDelay: 500,
     caughtUp: false,
@@ -111,6 +114,7 @@
   }
 
   let overRefreshTimer = null;
+  let visualRefreshTimer = null;
   function handleMessage(msg) {
     switch (msg.type) {
       case 'ball': {
@@ -125,6 +129,14 @@
         if (msg.isWicket) toast(`WICKET! ${msg.batter} out — ${msg.bowler} strikes`, 'wicket');
         clearTimeout(overRefreshTimer);
         overRefreshTimer = setTimeout(() => loadPredictionState().catch(() => {}), 250);
+        clearTimeout(visualRefreshTimer);
+        visualRefreshTimer = setTimeout(() => Promise.all([
+          api(`/api/matches/${MATCH_ID}/wagon-wheel`),
+          api(`/api/matches/${MATCH_ID}/pitch-map`),
+        ]).then(([w, p]) => {
+          renderWagonWheel(w.shots || []);
+          renderPitchMap(p.deliveries || []);
+        }).catch(() => {}), 1200);
         break;
       }
       case 'commentary': {
@@ -159,6 +171,18 @@
         break;
       case 'wicket':
         break; // handled on the ball message itself
+      case 'win_probability':
+        state.winProbability = msg;
+        renderWinProbability();
+        break;
+      case 'momentum':
+        state.momentum = msg;
+        renderMomentum();
+        break;
+      case 'highlights':
+        state.highlights = msg.highlights || [];
+        renderHighlights();
+        break;
       case 'innings_break':
         toast(`Innings break · Target ${msg.target}`, 'info');
         break;
@@ -296,6 +320,100 @@
     }
   }
 
+  function renderWinProbability() {
+    const wp = state.winProbability;
+    if (!wp) return;
+    $('wp-team-a').textContent = `${wp.batting === state.match?.teamA ? 'batting' : 'bowling'} ${state.match?.teamA || 'Team A'}`;
+    $('wp-team-b').textContent = `${wp.batting === state.match?.teamB ? 'batting' : 'bowling'} ${state.match?.teamB || 'Team B'}`;
+    $('wp-pct-a').textContent = `${wp.teamA}%`;
+    $('wp-pct-b').textContent = `${wp.teamB}%`;
+    $('wp-fill-a').setAttribute('width', String(wp.teamA));
+    $('wp-fill-b').setAttribute('x', String(wp.teamA));
+    $('wp-fill-b').setAttribute('width', String(wp.teamB));
+    $('wp-model').textContent = wp.model;
+    const f = wp.factors || {};
+    const parts = [];
+    if (f.requiredRuns !== null && f.requiredRuns !== undefined) parts.push(`${f.requiredRuns} runs needed from ${f.ballsRemaining} balls`);
+    if (f.requiredRunRate !== null && f.requiredRunRate !== undefined) parts.push(`RRR ${f.requiredRunRate}`);
+    if (f.currentRunRate !== undefined) parts.push(`CRR ${f.currentRunRate}`);
+    if (f.wicketsRemaining !== undefined) parts.push(`${f.wicketsRemaining} wickets left`);
+    $('wp-factors').textContent = parts.length ? parts.join(' · ') : 'First-innings projection';
+  }
+
+  function renderMomentum() {
+    const m = state.momentum;
+    if (!m) return;
+    $('momentum-label').textContent = m.label;
+    $('momentum-detail').textContent = `Recent RR ${m.recentRunRate} vs overall ${m.overallRunRate} · last ${m.recentBalls} deliveries`;
+    const svg = $('momentum-chart');
+    svg.replaceChildren();
+    const series = m.series || [];
+    const ns = 'http://www.w3.org/2000/svg';
+    const zero = document.createElementNS(ns, 'line');
+    zero.setAttribute('x1', '0'); zero.setAttribute('x2', '300');
+    zero.setAttribute('y1', '36'); zero.setAttribute('y2', '36');
+    zero.setAttribute('stroke', '#1e3a58'); zero.setAttribute('stroke-dasharray', '3 3');
+    svg.appendChild(zero);
+    if (series.length > 1) {
+      const step = 300 / (series.length - 1);
+      const pts = series.map((p, i) => `${(i * step).toFixed(1)},${(36 - p.score * 0.32).toFixed(1)}`).join(' ');
+      const poly = document.createElementNS(ns, 'polyline');
+      poly.setAttribute('points', pts);
+      poly.setAttribute('fill', 'none');
+      poly.setAttribute('stroke', m.score >= 0 ? '#c9ff3d' : '#ff6b6b');
+      poly.setAttribute('stroke-width', '2.5');
+      poly.setAttribute('stroke-linecap', 'round');
+      poly.setAttribute('stroke-linejoin', 'round');
+      svg.appendChild(poly);
+    }
+  }
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  function svgEl(tag, attrs) {
+    const n = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+    return n;
+  }
+
+  function renderWagonWheel(shots) {
+    const svg = $('wagon-wheel');
+    svg.replaceChildren();
+    svg.appendChild(svgEl('circle', { cx: 0, cy: 0, r: 98, fill: 'none', stroke: '#2ee6a8', 'stroke-opacity': .35, 'stroke-width': 1 }));
+    svg.appendChild(svgEl('circle', { cx: 0, cy: 0, r: 55, fill: 'none', stroke: '#2ee6a8', 'stroke-opacity': .2, 'stroke-width': 1 }));
+    svg.appendChild(svgEl('line', { x1: -98, y1: 0, x2: 98, y2: 0, stroke: '#2ee6a8', 'stroke-opacity': .15 }));
+    svg.appendChild(svgEl('line', { x1: 0, y1: -98, x2: 0, y2: 98, stroke: '#2ee6a8', 'stroke-opacity': .15 }));
+    for (const s of shots.slice(-80)) {
+      const color = s.runs === 6 ? '#c9ff3d' : s.runs === 4 ? '#2ee6a8' : '#8ba4c0';
+      svg.appendChild(svgEl('line', { x1: 0, y1: 0, x2: s.x, y2: s.y, stroke: color, 'stroke-width': s.runs >= 4 ? 2 : 1, 'stroke-opacity': .75 }));
+      svg.appendChild(svgEl('circle', { cx: s.x, cy: s.y, r: s.runs === 6 ? 3.5 : s.runs === 4 ? 2.8 : 1.8, fill: color }));
+    }
+    svg.appendChild(svgEl('circle', { cx: 0, cy: 0, r: 3, fill: '#ffffff' }));
+  }
+
+  function renderPitchMap(deliveries) {
+    const svg = $('pitch-map');
+    svg.replaceChildren();
+    svg.appendChild(svgEl('rect', { x: -14, y: -55, width: 28, height: 110, rx: 3, fill: '#b9a683', 'fill-opacity': .28, stroke: '#e4d2ad', 'stroke-opacity': .5 }));
+    svg.appendChild(svgEl('line', { x1: -14, y1: -45, x2: 14, y2: -45, stroke: '#ffffff', 'stroke-opacity': .45 }));
+    svg.appendChild(svgEl('line', { x1: -14, y1: 45, x2: 14, y2: 45, stroke: '#ffffff', 'stroke-opacity': .45 }));
+    for (const d of deliveries.slice(-80)) {
+      const color = d.isWicket ? '#ff6b6b' : d.extraType === 'wide' ? '#ffcf5c' : d.runs >= 4 ? '#c9ff3d' : '#eaf3ff';
+      svg.appendChild(svgEl('circle', { cx: d.x, cy: d.y, r: d.isWicket ? 4 : 3, fill: color, 'fill-opacity': .9 }));
+    }
+  }
+
+  function renderHighlights() {
+    const list = $('highlights');
+    list.replaceChildren();
+    $('highlights-empty').hidden = state.highlights.length > 0;
+    for (const h of state.highlights.slice(-8).reverse()) {
+      const li = el('li');
+      li.appendChild(el('span', 'hl-type', h.type.replace('_', ' ')));
+      li.appendChild(el('span', '', h.text));
+      list.appendChild(li);
+    }
+  }
+
   function renderChat() {
     const log = $('chat-log');
     log.replaceChildren();
@@ -354,10 +472,15 @@
   async function loadAll() {
     try {
       // One snapshot call replaces four round trips on initial load.
-      const [configRes, snapRes, chatRes] = await Promise.all([
+      const [configRes, snapRes, chatRes, wpRes, momRes, hlRes, wagonRes, pitchRes] = await Promise.all([
         api('/api/config'),
         api(`/api/matches/${MATCH_ID}/snapshot`),
         api(`/api/matches/${MATCH_ID}/chat`),
+        api(`/api/matches/${MATCH_ID}/win-probability`),
+        api(`/api/matches/${MATCH_ID}/momentum`),
+        api(`/api/matches/${MATCH_ID}/highlights`),
+        api(`/api/matches/${MATCH_ID}/wagon-wheel`),
+        api(`/api/matches/${MATCH_ID}/pitch-map`),
       ]);
       const snap = snapRes.snapshot;
       state.llm = configRes.llm;
@@ -375,6 +498,14 @@
         state.lastSeq = Math.max(state.lastSeq, snap.match.lastSeq);
         localStorage.setItem(LS.seq, String(state.lastSeq));
       }
+      state.winProbability = wpRes.winProbability;
+      state.momentum = momRes.momentum;
+      state.highlights = hlRes.highlights || [];
+      renderWinProbability();
+      renderMomentum();
+      renderHighlights();
+      renderWagonWheel(wagonRes.shots || []);
+      renderPitchMap(pitchRes.deliveries || []);
       renderScore();
       renderFeed();
     } catch (err) {

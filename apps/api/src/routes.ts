@@ -8,13 +8,15 @@ import {
   createUser, getUserByEmail, publicUser, listMatches, getMatch, matchSummary,
   getBallsSince, getPredictionState, insertPredictionAtomic,
   getLeaderboard, getOverPredictions, getOverRunTotal, insertChat, listChat,
-  buildFacts, getInningsSummary, getSnapshot, getOutboxPendingCount, upsertAdmin,
+  buildFacts, getInningsSummary, getSnapshot, getOutboxPendingCount, upsertAdmin, getAllBalls,
 } from './db.js';
 import { hashPassword, verifyPassword, signToken, authenticate, requireAdmin, requestUser } from './auth.js';
 import { rateLimiter } from './ratelimit.js';
 import { getLlm, moderateWithPolicy, llmMode } from './ai.js';
 import { bus } from './bus.js';
 import { recordBall, getSimulatorHealth, simulatorState } from './simulator.js';
+import { getAnalytics } from './analyticsService.js';
+import { inc, renderMetrics } from './metrics.js';
 import { queueStats } from './jobs.js';
 import { socketStats } from './ws.js';
 import { config } from './config.js';
@@ -37,6 +39,10 @@ async function requireMatch(id: string) {
 export function registerRoutes(app: FastifyInstance) {
   /* -------------------------------- health -------------------------------- */
   app.get('/api/health', async () => ({ status: 'ok' }));
+
+  app.get('/metrics', async (_req, reply) => {
+    return reply.type('text/plain; version=0.0.4').send(await renderMetrics());
+  });
 
   /* --------------------------------- auth ---------------------------------- */
   app.post('/api/auth/signup', async (req, reply) => {
@@ -202,6 +208,7 @@ export function registerRoutes(app: FastifyInstance) {
     }
 
     const message = await insertChat(id, user.id, body.text, !!moderation.flagged);
+    inc('chat_messages');
     bus.publish(id, 'chat', message);
     return reply.code(201).send({ message });
   });
@@ -222,8 +229,58 @@ export function registerRoutes(app: FastifyInstance) {
     }
     const facts = await buildFacts(id);
     if (!facts) throw Object.assign(new Error('No data available for this match'), { statusCode: 404 });
-    const answer = await getLlm().ask(body.question, facts);
-    return { answer, asOfSeq: facts.lastBallSeq };
+    const analytics = await getAnalytics(id);
+    const enriched = { ...facts, derived: analytics?.derived ?? null };
+    const answer = await getLlm().ask(body.question, enriched);
+    inc('ask_requests');
+    return { answer, asOfSeq: facts.lastBallSeq, model: getLlm().name };
+  });
+
+  /* --------------------------- analytics endpoints -------------------------- */
+  app.get('/api/matches/:id/win-probability', async (req) => {
+    const { id } = req.params as { id: string };
+    await requireMatch(id);
+    return { winProbability: (await getAnalytics(id))?.winProbability };
+  });
+
+  app.get('/api/matches/:id/momentum', async (req) => {
+    const { id } = req.params as { id: string };
+    await requireMatch(id);
+    return { momentum: (await getAnalytics(id))?.momentum };
+  });
+
+  app.get('/api/matches/:id/wagon-wheel', async (req) => {
+    const { id } = req.params as { id: string };
+    const match = await requireMatch(id);
+    const balls = (await getAllBalls(id)).filter((b) => b.cycle === Number(match.cycle) && b.shot);
+    return {
+      cycle: Number(match.cycle),
+      shots: balls.map((b) => ({
+        seq: b.seq, batter: b.batter, runs: b.batterRuns,
+        x: b.shot!.x, y: b.shot!.y,
+      })),
+    };
+  });
+
+  app.get('/api/matches/:id/pitch-map', async (req) => {
+    const { id } = req.params as { id: string };
+    const match = await requireMatch(id);
+    const balls = (await getAllBalls(id)).filter((b) => b.cycle === Number(match.cycle) && b.pitch);
+    return {
+      cycle: Number(match.cycle),
+      deliveries: balls.map((b) => ({
+        seq: b.seq, bowler: b.bowler, runs: b.runs,
+        isWicket: b.isWicket, extraType: b.extraType,
+        x: b.pitch!.x, y: b.pitch!.y,
+      })),
+    };
+  });
+
+  app.get('/api/matches/:id/highlights', async (req) => {
+    const { id } = req.params as { id: string };
+    await requireMatch(id);
+    const a = await getAnalytics(id);
+    return { asOfSeq: a?.asOfSeq ?? 0, highlights: a?.highlights ?? [] };
   });
 
   /* -------------------------------- summaries ------------------------------ */

@@ -7,7 +7,10 @@ import {
   updateMatch, getLatestBall, type BallInput,
 } from './db.js';
 import { bucketForRuns } from './scorecard.js';
-import { classifyDelivery, inningsTeams, matchResult, type DeliverySpec, type ExtraType, type WicketType } from './cricket.js';
+import { refreshAnalytics, getCachedAnalytics } from './analyticsService.js';
+import type { CommentaryContext } from './ai.js';
+import { inc } from './metrics.js';
+import { classifyDelivery, generateCoordinates, inningsTeams, matchResult, type DeliverySpec, type ExtraType, type WicketType } from './cricket.js';
 import type { BallMessage } from './contracts.js';
 
 const INDIA_BATTERS = ['Rohit Sharma', 'Shubman Gill', 'Virat Kohli', 'Shreyas Iyer', 'KL Rahul', 'Hardik Pandya'];
@@ -90,15 +93,16 @@ export async function recordBall(matchId = DEMO_MATCH_ID, force?: ForcedBall): P
     : randomOutcome();
   const classified = classifyDelivery(spec);
 
+  const coordinates = generateCoordinates(classified);
   const input: BallInput = {
-    cycle, innings, over, ballInOver, batter, bowler, ...classified,
+    cycle, innings, over, ballInOver, batter, bowler, ...classified, ...coordinates,
   };
   const ball = await insertBall(matchId, input);
+  inc('balls_recorded');
   lastBallAt = Date.now();
   lastBallSeq = ball.seq;
   lastBallError = '';
 
-  enqueueCommentary(matchId, ball);
   if (ball.isWicket) {
     bus.publish(matchId, 'wicket', { seq: ball.seq, batter: ball.batter, bowler: ball.bowler,
       wicketType: ball.wicketType, bowlerWicket: input.bowlerWicket });
@@ -115,6 +119,19 @@ export async function recordBall(matchId = DEMO_MATCH_ID, force?: ForcedBall): P
   }
 
   const updated = await getInningsStats(matchId, cycle, innings);
+  const cached = getCachedAnalytics(matchId)?.derived;
+  const targetNow = match.target === null || match.target === undefined ? null : Number(match.target);
+  const context: CommentaryContext = {
+    innings,
+    target: targetNow,
+    requiredRuns: targetNow === null ? null : Math.max(0, targetNow - updated.runs),
+    requiredRunRate: cached?.requiredRunRate ?? null,
+    ballsRemaining: Math.max(0, config.inningsBalls - updated.legal),
+    wicketsRemaining: Math.max(0, 10 - updated.wickets),
+    phase: updated.legal <= 12 ? 'powerplay' : updated.legal >= config.inningsBalls - 12 ? 'death' : 'middle',
+  };
+  enqueueCommentary(matchId, ball, context);
+
   const facts = await buildFacts(matchId, innings, cycle);
   const overLimit = config.inningsBalls;
   const target = match.target === null || match.target === undefined ? null : Number(match.target);
@@ -152,6 +169,8 @@ export async function recordBall(matchId = DEMO_MATCH_ID, force?: ForcedBall): P
     bus.publish(matchId, 'match_end', { cycle, result, target, runs: updated.runs, wickets: updated.wickets });
   }
 
+  // Generated once per ball, cached and broadcast to every fan (never per-fan LLM calls).
+  await refreshAnalytics(matchId);
   return ball;
 }
 

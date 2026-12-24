@@ -102,6 +102,27 @@ export function classifyDelivery(spec: DeliverySpec): ClassifiedDelivery {
   };
 }
 
+/** Generate wagon-wheel and pitch-map coordinates for a delivery. */
+export function generateCoordinates(spec: ClassifiedDelivery) {
+  if (!spec.isDelivery) return { shot: null, pitch: null };
+  const pitch = {
+    x: Math.round((Math.random() - 0.5) * 44),   // line/length across the pitch
+    y: Math.round((Math.random() - 0.5) * 90),   // full to short of a length
+  };
+  if (!spec.isLegal && (spec.extraType === 'wide' || spec.extraType === 'noball')) {
+    return { shot: null, pitch };
+  }
+  const angle = Math.random() * Math.PI * 2;
+  const radius = spec.batterRuns === 6 ? 92 + Math.random() * 8
+    : spec.batterRuns === 4 ? 72 + Math.random() * 18
+    : spec.batterRuns >= 1 ? 22 + Math.random() * 38
+    : Math.random() * 10;
+  return {
+    shot: { x: Math.round(Math.cos(angle) * radius), y: Math.round(Math.sin(angle) * radius) },
+    pitch,
+  };
+}
+
 /** Which team is batting in a given innings of the demo match. */
 export function inningsTeams(teamA: string, teamB: string, innings: number) {
   return innings % 2 === 1

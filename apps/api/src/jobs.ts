@@ -1,4 +1,4 @@
-import { getLlm, MockProvider } from './ai.js';
+import { getLlm, MockProvider, type CommentaryContext } from './ai.js';
 import { setCommentary, saveInningsSummary, type Facts } from './db.js';
 import { bus } from './bus.js';
 import type { BallMessage } from './contracts.js';
@@ -60,14 +60,14 @@ class WorkQueue {
 export const aiQueue = new WorkQueue(2, 200);
 const mock = new MockProvider();
 
-export function enqueueCommentary(matchId: string, ball: BallMessage) {
+export function enqueueCommentary(matchId: string, ball: BallMessage, context?: CommentaryContext) {
   aiQueue.push(async () => {
     let text: string;
     try {
-      text = await getLlm().commentary(ball);
+      text = await getLlm().commentary(ball, context);
     } catch (err) {
       console.warn('[jobs] LLM commentary failed, using deterministic fallback:', (err as Error).message);
-      text = await mock.commentary(ball);
+      text = await mock.commentary(ball, context);
     }
     await setCommentary(matchId, ball.seq, text);
   });

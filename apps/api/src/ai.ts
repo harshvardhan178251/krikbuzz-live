@@ -4,9 +4,19 @@ import type { BallMessage } from './contracts.js';
 
 export type ModerationResult = { allowed: boolean; reason?: string; source?: string; flagged?: boolean };
 
+export type CommentaryContext = {
+  innings: number;
+  target: number | null;
+  requiredRuns: number | null;
+  requiredRunRate: number | null;
+  ballsRemaining: number;
+  wicketsRemaining: number;
+  phase: 'powerplay' | 'middle' | 'death';
+};
+
 export interface LlmProvider {
   readonly name: string;
-  commentary(ball: BallMessage): Promise<string>;
+  commentary(ball: BallMessage, context?: CommentaryContext): Promise<string>;
   moderate(text: string): Promise<ModerationResult>;
   ask(question: string, facts: Facts): Promise<string>;
   summary(facts: Facts): Promise<string>;
@@ -50,6 +60,7 @@ export function verifyStructuredFacts(answer: string, facts: Facts): string {
       extras: facts.extras,
       boundaries: facts.boundaries,
       innings: facts.match.innings,
+      derived: (facts as any).derived,
     }).match(/\d+(?:\.\d+)?/g) ?? [])
   );
 
@@ -59,7 +70,7 @@ export function verifyStructuredFacts(answer: string, facts: Facts): string {
     if (mentioned.length !== 1) continue;
     const allowed = new Set(byPlayer.get(mentioned[0])!);
     // Only allow match-level numbers when the clause is about match totals.
-    if (/\b(score|overs|run rate|total|innings|sixes?|fours?|extras?|wickets have)\b/i.test(clause)) {
+    if (/\b(score|overs?|run rate|required|total|innings|sixes?|fours?|extras?|wickets have|economy|strike rate|probability|momentum|needed|balls|chance|scenario|winning)\b/i.test(clause)) {
       for (const n of contextual) allowed.add(n);
     }
     const used = clause.match(/\d+(?:\.\d+)?/g) ?? [];
@@ -111,7 +122,7 @@ export async function moderateWithPolicy(text: string): Promise<ModerationVerdic
 export class MockProvider implements LlmProvider {
   readonly name = 'mock-deterministic';
 
-  async commentary(ball: BallMessage): Promise<string> {
+  async commentary(ball: BallMessage, context?: CommentaryContext): Promise<string> {
     const { batter, bowler, runs, isWicket, isLegal, extraType, wicketType } = ball;
     let line: string;
     if (isWicket) {
@@ -131,7 +142,15 @@ export class MockProvider implements LlmProvider {
     } else {
       line = `${batter} collects ${runs} runs off ${bowler}'s delivery.`;
     }
-    return guardAnswer(line, ball);
+    // Context-aware significance line, grounded only in stored match state.
+    if (context) {
+      if (context.innings === 2 && context.requiredRuns !== null && context.ballsRemaining <= 12 && context.requiredRuns <= 24) {
+        line += ` ${context.requiredRuns} needed from ${context.ballsRemaining} balls now.`;
+      } else if (context.phase === 'death' && (runs === 4 || runs === 6 || isWicket)) {
+        line += ` A big moment in the death overs.`;
+      }
+    }
+    return guardAnswer(line, { ball, context });
   }
 
   async moderate(text: string): Promise<ModerationResult> {
@@ -141,9 +160,26 @@ export class MockProvider implements LlmProvider {
   async ask(question: string, facts: Facts): Promise<string> {
     const q = question.toLowerCase();
     const s = facts.score;
+    const d = (facts as any).derived;
     let answer: string | null = null;
 
-    if (/top scorer|highest score|most runs|leading run|top run/.test(q)) {
+    if (/what if|loses? two wickets|lose 2 wickets|scenario/.test(q) && d?.scenario?.twoWicketsLost) {
+      const sc = d.scenario.twoWicketsLost;
+      answer = `With two extra wickets lost, ${facts.match.teamA}'s win probability would be ${sc.teamA}% and ${facts.match.teamB}'s ${sc.teamB}%.`;
+    } else if (/win probability|chance of winning|who will win|winning chance/.test(q) && d?.winProbability) {
+      const wp = d.winProbability;
+      answer = `${facts.match.teamA} ${wp.teamA}% · ${facts.match.teamB} ${wp.teamB}% (${wp.model}).`;
+    } else if (/required run rate|needed run rate|runs needed|runs required|target/.test(q) && d?.requiredRunRate !== undefined && d?.requiredRunRate !== null) {
+      answer = `They need ${d.requiredRuns} runs from ${d.ballsRemaining} balls — a required run rate of ${d.requiredRunRate}.`;
+    } else if (/momentum|dominat/.test(q) && d?.momentum) {
+      answer = `Momentum is ${d.momentum.label} (score ${d.momentum.score}, recent run rate ${d.momentum.recentRunRate}).`;
+    } else if (/economy|economical|best bowler/.test(q) && d?.bowlers?.length) {
+      const best = [...d.bowlers].sort((a: any, b: any) => a.economy - b.economy)[0];
+      answer = `${best.bowler} has the best economy at ${best.economy} runs per over, with ${best.wickets} wickets.`;
+    } else if (/strike rate|performing better|compare/.test(q) && d?.batters?.length) {
+      const best = [...d.batters].sort((a: any, b: any) => b.strikeRate - a.strikeRate)[0];
+      answer = `${best.batter} has the highest strike rate among batters at ${best.strikeRate}, with ${best.runs} runs.`;
+    } else if (/top scorer|highest score|most runs|leading run|top run/.test(q)) {
       const top = facts.topScorers[0];
       if (top) answer = `The top scorer is ${top.batter} with ${top.runs} runs from ${top.ballsFaced} balls.`;
     } else if (/run rate|\brr\b|rate of scoring/.test(q)) {
@@ -217,14 +253,14 @@ class OpenAiCompatibleProvider implements LlmProvider {
     return String(json?.choices?.[0]?.message?.content ?? '').trim();
   }
 
-  async commentary(ball: BallMessage): Promise<string> {
+  async commentary(ball: BallMessage, context?: CommentaryContext): Promise<string> {
     const line = await this.complete(
-      'You are a cricket commentator. Write exactly ONE short, energetic line of commentary. ' +
-      'Use ONLY the ball data provided. Never invent names, numbers, players, or events. ' +
-      'Do not mention anything that is not in the data. Return only the sentence.',
-      JSON.stringify(ball)
+      'You are a cricket commentator. Write exactly ONE short, energetic line of commentary ' +
+      'that explains the significance of the delivery using ONLY the ball data and match context provided. ' +
+      'Never invent names, numbers, players, or events. Return only the sentence.',
+      JSON.stringify({ ball, context })
     );
-    return guardAnswer(line, ball) || 'A ball goes by.';
+    return guardAnswer(line, { ball, context }) || 'A ball goes by.';
   }
 
   async moderate(text: string): Promise<ModerationResult> {
