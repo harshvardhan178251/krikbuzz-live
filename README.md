@@ -1,6 +1,8 @@
 # Krikbuzz Live
 
-A real-time cricket match centre built to stay open through an entire match: live scoreboard, ball-by-ball feed with context-aware AI commentary, win probability, momentum, wagon wheel and pitch map, over predictions and leaderboard, fan chat with hybrid AI moderation, automatic highlights, and an "Ask the match" Match Analyst grounded strictly in stored data. A built-in simulator runs a complete demo match (`demo`) on a loop — innings break, target chase, result, then a new cycle forever.
+A real-time cricket match centre built to stay open through an entire match: live scoreboard, ball-by-ball feed with context-aware AI commentary, a unified Cricket Intelligence Engine (win probability, momentum, critical moments, player impact, matchups, what-if), wagon wheel and pitch map, over predictions and leaderboard, fan chat with hybrid AI moderation, automatic highlights, and a tool-based "Ask the match" Match Analyst grounded strictly in stored data. A built-in simulator runs a complete demo match (`demo`) on a loop — innings break, target chase, result, then a new cycle forever.
+
+**Current state:** live OpenRouter AI enabled (`llmMode: "live"`), **50 automated tests passing**, **1,000-client fan-out at p99 67 ms** on local loopback, chaos/provider-outage checks passing, production Docker/PostgreSQL/Redis deployment ready.
 
 One Fastify process serves the REST API, the WebSocket hub, and a mobile-first installable PWA on a single port. **Local development needs zero infrastructure** (Node 24 built-in SQLite WAL); **production uses PostgreSQL for concurrent writes plus Redis** for cross-instance pub/sub, durable ball streams, shared rate limits, and leader leases.
 
@@ -50,8 +52,8 @@ Copy `.env.example` to `.env` to customise the port, JWT secret, LLM provider, D
   │  ├─ bus            in-process fan-out + 5000-ball cache   │
   │  ├─ simulator      demo ball every 2.8s, fenced lease     │
   │  ├─ outbox         committed ball events, retried         │
-  │  ├─ intelligence   once per ball: features, prob, momentum,   │
-  │                 critical moments, impact, matchups, what-if│
+  │  ├─ intelligence   once per ball: features, win prob,       │
+  │  │                 momentum, impact, matchups, what-if     │
   │  └─ AI work queue  bounded, concurrency 2, fallback       │
   └───────┬───────────────────────┬───────────────────────────┘
           │ async QueryClient     │ optional REDIS_URL
@@ -73,7 +75,7 @@ Copy `.env.example` to `.env` to customise the port, JWT secret, LLM provider, D
 
 ## HTTP contract
 
-All responses are JSON. Protected routes use `Authorization: Bearer <token>`; the WebSocket accepts the token via `?token=` (browsers cannot set WS headers) or cookie.
+All responses are JSON. Protected routes use `Authorization: Bearer <token>`. For the WebSocket the client fetches a 60 s ticket from `POST /api/ws-ticket` and connects with `?ticket=`; `?token=` (JWT) and cookie remain accepted for contract compatibility.
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
@@ -110,9 +112,9 @@ All responses are JSON. Protected routes use `Authorization: Bearer <token>`; th
 | GET | `/api/matches/:id/commentary/:seq` | — | cached per-language commentary variants for a ball |
 | GET | `/metrics` | — | Prometheus text counters and gauges |
 | POST | `/api/matches/:id/simulate` | **admin** | force one ball; optional `{runs,batterRuns,wicket,wicketType,extra}` where extra is `wide\|noball\|bye\|legbye\|penalty\|overthrow` |
-| GET | `/api/config` | — | demo match id, LLM name and `llmMode`, moderation policy, rate limits |
+| GET | `/api/config` | — | demo id, LLM name and `llmMode`, `dataMode`, `winProbabilityModel`, commentary styles/languages, moderation policy, rate limits |
 | GET | `/api/stats` | — | uptime, DB driver, Redis, simulator health/watchdog, sockets, AI queue, outbox, memory |
-| WS | `/ws?matchId=<id>&since=<seq>&token=<jwt>` | optional | server-push stream |
+| WS | `/ws?matchId=<id>&since=<seq>&ticket=<60s-ticket>` | optional | server-push stream (`?token=` also accepted) |
 
 ### WebSocket message types
 
@@ -178,7 +180,7 @@ Bearer auth, Redis sliding-window rate limit of 5 messages per 10 s per user+mat
 
 ### 6. AI commentary and summaries off the hot path
 
-The ball is committed, published through the outbox and fanned out immediately. **One** commentary job is generated per ball (never once per fan), stored in `balls.commentary`, cached with the ball, and broadcast as a single `commentary` message to everyone. A bounded work queue (depth 200, concurrency 2, 2 retries) calls the provider with ball data plus match context (target, required runs, balls left, phase) so the line explains the significance of the delivery. With no `LLM_KEY` the deterministic grounded mock runs; with a key any OpenAI-compatible REST endpoint (currently OpenRouter `openrouter/free`; also Groq, OpenRouter paid models or Gemini-compatible) is used, with graceful fallback on provider errors. At an innings end, an AI highlights summary is queued and published (G2).
+The ball is committed, published through the outbox and fanned out immediately. **One** commentary job is generated per ball per configured language/style (never once per fan), stored in `commentary_cache` (and `balls.commentary` for English), cached, and broadcast as `commentary` messages to everyone. A bounded work queue (depth 200, concurrency 2, 2 retries) calls the provider with ball data plus a structured match-state object (target, required runs/RR, balls/wickets left, win probability, momentum, phase) so the line explains the significance of the delivery. With no `LLM_KEY` the deterministic grounded mock runs; with a key any OpenAI-compatible REST endpoint (currently OpenRouter `openrouter/free`; also Groq, OpenRouter paid models or Gemini-compatible) is used, with graceful fallback on provider errors. At an innings end, an AI highlights summary is queued and published (G2).
 
 ### 7. Slow clients and reconnect storms
 
@@ -245,6 +247,20 @@ Production deployment (Docker + Postgres + Redis + TLS) is in `DEPLOYMENT.md`.
 
 ---
 
+## What has been built (complete record)
+
+| Area | Delivered |
+|---|---|
+| Contract & auth | `/api/health`, signup/login (`bcrypt`, JWT), server-enforced `fan`/`admin`, admin-only `/simulate`, controlled `ADMIN_BOOTSTRAP_TOKEN` bootstrap, IP signup limit, 60 s WebSocket tickets |
+| Live feed & scoring | Sequenced balls with `UPDATE ... RETURNING` atomic seq, per-ball running totals, legal-ball overs, run rate safe at zero legal balls, complete extras model (wide, no-ball, bye, leg-bye, penalty, overthrow), team vs bowler wickets, run-out on no-ball, retired out, full innings break/target/result/new-cycle lifecycle |
+| Realtime | Subscribe-before-replay, buffered live events, complete replay from Redis Streams → 5000-ball cache → paginated SQL before `replay_complete`, `asOfSeq` snapshot, transactional outbox, bounded per-socket queues, slow-client eviction, jittered client reconnect |
+| Predictions & chat | First-delivery (incl. extras) over locking, atomic lock+insert transaction, one pick per fan per over, 10/3/0 scoring, idempotent `settlements` PK, live leaderboard; chat rate limit 5/10 s, hybrid rules+AI moderation (422), `rules-fallback`/`strict` (503) policies |
+| AI | Live OpenRouter REST adapter (`openrouter/free`) + grounded deterministic fallback, numeric + player–stat association guardrails, tool-based Match Analyst with hypothetical labelling, context-aware multilingual/styled commentary cached once per ball per language, Ask quota, innings summaries |
+| Intelligence engine | Feature engineering, resource-logistic-v2 win probability (+ optional trained model), momentum v2, critical moments, context-aware player impact, batter-vs-bowler matchups, what-if simulator, automatic highlights, wagon wheel, pitch map |
+| Data & training | SQLite WAL local / PostgreSQL production behind one `QueryClient`, live migration helper, optional Redis pub/sub+Streams, `demo` vs `external` provider modes, Python training/calibration pipeline (chronological split, log loss, Brier score, calibration bins) |
+| Deployment & ops | Multi-stage Dockerfile, Compose stack (API + Postgres + Redis), security headers/CSP, TLS reverse-proxy guide, backups/rollback, Prometheus `/metrics`, `/api/stats` diagnostics, simulator lease/watchdog/restart recovery, `npm run chaos` |
+| Quality | Mobile-first accessible PWA (offline scorecard, loading/empty/error states, stale-data banner, voice Ask), 50 automated tests across 4 suites, progressive load testing to 1,000+ clients, reproducible benchmark report |
+
 ## Walkthrough answers
 
 **Q: How does a reconnecting fan get missed balls?**
@@ -277,4 +293,4 @@ Per-process connection/FD/memory limits (~10k–50k sockets per Node instance, ~
 
 ## UX & accessibility
 
-Responsive mobile-first layout that expands to two columns on desktop; loading skeletons, empty states, error banners and toast feedback; `aria-live` scoreboard, chat and answer regions; labelled form controls, skip link, visible focus rings, keyboard-operable tabs and buttons, and `prefers-reduced-motion` support.
+Responsive mobile-first layout that expands to two columns on desktop; loading skeletons, empty states, error banners, stale-data banner, offline indicator and toast feedback; `aria-live` scoreboard, chat and answer regions; labelled form controls, skip link, visible focus rings, keyboard-operable tabs and buttons, and `prefers-reduced-motion` support.
