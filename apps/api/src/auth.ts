@@ -20,10 +20,29 @@ export function verifyPassword(password: string, hash: string): boolean {
 
 export function signToken(user: { id: string; role: string }): string {
   return jwt.sign(
-    { sub: user.id, role: user.role },
+    { sub: user.id, role: user.role, kind: 'access' },
     config.jwtSecret,
     { expiresIn: '7d' }
   );
+}
+
+/** Short-lived (60s) single-purpose token for WebSocket handshakes. */
+export function signWsTicket(user: { id: string; role: string }): string {
+  return jwt.sign(
+    { sub: user.id, role: user.role, kind: 'ws-ticket' },
+    config.jwtSecret,
+    { expiresIn: '60s' }
+  );
+}
+
+export async function userFromWsTicket(ticket: string | null): Promise<AuthedUser | null> {
+  if (!ticket) return null;
+  try {
+    const payload = jwt.verify(ticket, config.jwtSecret) as { sub: string; kind?: string };
+    if (payload.kind !== 'ws-ticket') return null;
+    const row = await getUserById(payload.sub);
+    return row ? publicUser(row) : null;
+  } catch { return null; }
 }
 
 /** Returns the user for a token, or null. Never throws. */

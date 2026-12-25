@@ -1,12 +1,12 @@
 # Performance benchmark report
 
-Generated: 2026-12-22T19:13:22.727Z
+Generated: 2026-12-24T17:39:08.486Z
 
 ## Test environment
 
 - Target: **http://localhost:3000**
 - Network: local loopback (no WAN latency)
-- Test duration / shape: single-ball burst per stage
+- Test duration / shape: single-ball burst per stage, progressive ramp
 - Client: Node v24.16.0 on win32 10.0.26300 (x64)
 - Report generated from `npm run benchmark` (`scripts/benchmark-report.mjs`)
 
@@ -14,9 +14,10 @@ Generated: 2026-12-22T19:13:22.727Z
 
 | Clients | p50 ms | p95 ms | p99 ms | Max ms | Wall ms | Heap MiB | RSS MiB | Slow closed | SLA |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 50 | 8 | 9 | 9 | 9 | 12 | 18 | 70 | 0 | PASS |
-| 100 | 8 | 9 | 9 | 9 | 13 | 19 | 73 | 0 | PASS |
-| 200 | 7 | 8 | 8 | 8 | 19 | 22 | 81 | 0 | PASS |
+| 50 | 7 | 8 | 8 | 8 | 18 | 20 | 101 | 0 | PASS |
+| 100 | 4 | 5 | 5 | 5 | 19 | 21 | 106 | 0 | PASS |
+| 500 | 23 | 26 | 27 | 27 | 78 | 26 | 121 | 0 | PASS |
+| 1000 | 58 | 66 | 67 | 67 | 162 | 35 | 144 | 0 | PASS |
 
 ## Interpretation and caveats
 

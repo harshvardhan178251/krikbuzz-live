@@ -17,10 +17,11 @@ npm start
 Open **http://localhost:3000**. The demo starts bowling within a few seconds (one ball every ~2.8 s, looping forever).
 
 ```bash
-npm test          # 42 unit, contract, cricket and analytics tests
+npm test          # 50 unit, contract, cricket, analytics and intelligence tests
 npm run build     # TypeScript compile -> apps/api/dist
-npm run loadtest  # progressive 50/100/200-client fan-out + p50/p95/p99 (server must be running)
+npm run loadtest  # progressive fan-out + p50/p95/p99 (STAGES=50,100,500,1000,2000...)
 npm run benchmark # loadtest + reproducible performance report with environment metadata
+npm run chaos     # AI-outage degradation test (fallback commentary, moderation policies, outbox)
 ```
 
 **Dev accounts** (dev only — admin seeding is disabled by default in production):
@@ -32,7 +33,7 @@ npm run benchmark # loadtest + reproducible performance report with environment 
 
 Copy `.env.example` to `.env` to customise the port, JWT secret, LLM provider, DB driver, moderation failure policy, or enable Redis. `.env` is gitignored — never commit API keys. The local `.env` is configured with **OpenRouter (live AI)** via `LLM_PROVIDER=openai-compatible`, `LLM_BASE_URL=https://openrouter.ai/api/v1` and `LLM_MODEL=openrouter/free`; confirm with `GET /api/config` → `"llmMode": "live"`. See `docs/AI_SETUP.md` for Groq/OpenRouter/Gemini setup and judge admin bootstrap.
 
-**Further docs:** `DEPLOYMENT.md` (Docker, Postgres, TLS proxy, backups, env reference) · `SYSTEM_DESIGN.md` (design concepts, drawbacks and mitigations, capacity model, failure matrix) · `docs/AI_SETUP.md` (real LLM provider + judge admin bootstrap) · `docs/PERFORMANCE_REPORT.md` (generated benchmark evidence).
+**Further docs:** `DEPLOYMENT.md` (Docker, Postgres, TLS proxy, backups, env reference) · `SYSTEM_DESIGN.md` (design concepts, drawbacks and mitigations, capacity model, failure matrix) · `docs/AI_SETUP.md` (real LLM provider + judge admin bootstrap) · `docs/DATA_PROVIDERS.md` (demo vs licensed real-match data) · `apps/api/ml/README.md` (historical-data training & calibration) · `docs/PERFORMANCE_REPORT.md` (generated benchmark evidence).
 
 ---
 
@@ -49,7 +50,8 @@ Copy `.env.example` to `.env` to customise the port, JWT secret, LLM provider, D
   │  ├─ bus            in-process fan-out + 5000-ball cache   │
   │  ├─ simulator      demo ball every 2.8s, fenced lease     │
   │  ├─ outbox         committed ball events, retried         │
-  │  ├─ analytics      once per ball: win prob/momentum/highlights │
+  │  ├─ intelligence   once per ball: features, prob, momentum,   │
+  │                 critical moments, impact, matchups, what-if│
   │  └─ AI work queue  bounded, concurrency 2, fallback       │
   └───────┬───────────────────────┬───────────────────────────┘
           │ async QueryClient     │ optional REDIS_URL
@@ -79,6 +81,7 @@ All responses are JSON. Protected routes use `Authorization: Bearer <token>`; th
 | POST | `/api/auth/signup` | — | `{email,password,name}` → `{token,user}` (role always `fan`) |
 | POST | `/api/auth/login` | — | `{email,password}` → `{token,user}` |
 | POST | `/api/auth/admin-bootstrap` | `ADMIN_BOOTSTRAP_TOKEN` | controlled one-time judge/admin account creation (404 when unset) |
+| POST | `/api/ws-ticket` | fan/admin | short-lived 60 s WebSocket ticket (preferred over query JWT) |
 | GET | `/api/auth/me` | fan/admin | current user |
 | GET | `/api/matches` | — | all matches with live scoreboards |
 | GET | `/api/matches/:id` | — | one match |
@@ -98,6 +101,13 @@ All responses are JSON. Protected routes use `Authorization: Bearer <token>`; th
 | GET | `/api/matches/:id/highlights` | — | automatic wickets, boundary streaks and milestones |
 | GET | `/api/matches/:id/wagon-wheel` | — | batter shot coordinates |
 | GET | `/api/matches/:id/pitch-map` | — | delivery landing coordinates |
+| GET | `/api/matches/:id/intelligence` | — | unified engine snapshot (features, probability, momentum, impact, matchups) |
+| GET | `/api/matches/:id/matchups` | — | batter vs bowler records with sample size |
+| GET | `/api/matches/:id/player-impact` | — | context-aware player impact ranking |
+| GET | `/api/matches/:id/critical-moments` | — | turning points by probability swing |
+| POST | `/api/matches/:id/what-if` | — | `{runs,wickets,balls,label}` hypothetical scenario, explicitly labelled |
+| GET | `/api/matches/:id/commentary/styles` | — | available commentary styles and languages |
+| GET | `/api/matches/:id/commentary/:seq` | — | cached per-language commentary variants for a ball |
 | GET | `/metrics` | — | Prometheus text counters and gauges |
 | POST | `/api/matches/:id/simulate` | **admin** | force one ball; optional `{runs,batterRuns,wicket,wicketType,extra}` where extra is `wide\|noball\|bye\|legbye\|penalty\|overthrow` |
 | GET | `/api/config` | — | demo match id, LLM name and `llmMode`, moderation policy, rate limits |
@@ -115,7 +125,7 @@ All responses are JSON. Protected routes use `Authorization: Bearer <token>`; th
 {"type":"prediction",...} {"type":"wicket",...}
 {"type":"innings_end",...} {"type":"innings_break",...} {"type":"innings_start",...}
 {"type":"match_end",...} {"type":"new_cycle",...} {"type":"innings_summary",...}
-{"type":"win_probability",...} {"type":"momentum",...} {"type":"highlights",...}
+{"type":"intelligence",...} {"type":"win_probability",...} {"type":"momentum",...} {"type":"highlights",...}
 ```
 
 ---
@@ -176,19 +186,28 @@ Each socket has a bounded outbound queue (64 messages) and a 1 MB `bufferedAmoun
 
 ---
 
-### 8. Match insights (computed once per ball)
+### 8. Unified Cricket Intelligence Engine (computed once per ball)
 
-`src/analytics.ts` computes three signals from **stored ball data only**, once per ball in `analyticsService.refreshAnalytics()`, caches the result, and broadcasts it to every fan (`win_probability`, `momentum`, `highlights` WS events). No fan triggers an individual model call:
+`src/intelligence.ts` + `intelligenceService.ts` form one engine that extracts engineered features (`runs`, `wickets`, `balls_remaining`, `current/required RR`, recent 6/12-ball RR, partnership, pressure index) from **stored ball data only**, computes every signal **once per ball**, caches the unified snapshot and broadcasts it (`intelligence` plus lightweight `win_probability`, `momentum`, `highlights` events). No fan triggers an individual model call.
 
-- **Win probability:** a transparent `resource-logistic-v1` model using runs, wickets, balls remaining, target and required run rate. It sums to 100 %, includes its factors and labels itself honestly — it is **not** a fictitious trained ML model on invented historical data.
-- **Momentum:** rolling 12-delivery run rate vs innings baseline, boundaries, dots and wickets; emits a -100…+100 score, label and sparkline series.
-- **Automatic highlights:** wickets, consecutive boundaries, half-centuries/centuries and momentum swings.
+- **Win probability v2:** transparent `resource-logistic-v2` using engineered features; sums to 100 % with factors. If you supply a real historical CSV, `apps/api/ml/train_win_probability.py` trains and calibrates a logistic model on a chronological split (log loss, Brier score, calibration bins) and exports `ml/model.json`, which the engine loads and blends (60/40) as `trained-logistic-v1+blend`. No historical data is fabricated.
+- **Momentum v2:** blends 6-ball, 12-ball and innings-long run rates with match situation and wickets, avoiding overreaction to one big over.
+- **Critical moments:** turning points ranked by win-probability swing in stored deliveries.
+- **Player impact / matchups:** context-aware impact score (phase-weighted runs, strike rate, wickets, economy, dots) and batter-vs-bowler records with sample size.
+- **What-if simulator:** fan scenarios (`POST /what-if`) recalculate projected outcome and are explicitly labelled `[Model-based scenario]`.
+- **Wagon wheel & pitch map:** interactive SVG from per-delivery coordinates stored on the ball row (simulated in demo mode, replaceable with licensed tracking data).
 
-The Insights tab also renders an interactive **wagon wheel** and **bowling pitch map** from per-delivery coordinates stored in the ball row.
+### 9. Tool-based Match Analyst
 
-### 9. Advanced "Ask the Match" (Match Analyst)
+`src/analystTools.ts` routes questions to SQL/intelligence tools (`sql_player_aggregation`, `team_stats`, `sql_bowler_stats`, `ml_inference`, `scenario_model`, `momentum_analysis`, `statistical_explanation`, `player_impact`, `batter_bowler_matchup`, `scorecard`) and returns `{tool, answer, hypothetical}`. The live LLM receives the verified tool answer as grounding and must not contradict it; if unavailable, blank or over-refusing, the grounded tool answer is returned directly. Hypothetical answers are labelled as model-based, and unanswerable questions still return *"I don't have that data for this match."*
 
-`Ask` now receives SQL-derived `derived` metrics (strike rate, economy, required run rate, win probability, momentum, and a deterministic *what-if* for losing two extra wickets). The live provider's system prompt names those exact fields; if the provider is unavailable, blank or over-refuses, a deterministic SQL-grounded analyst answers instead. It handles "What is the win probability?", "What is the required run rate?", "Which bowler has the best economy?", "Which batter has the best strike rate?", "What is the momentum?" and "What happens if India loses two wickets?" — under numeric and player–stat association guardrails, still refusing unanswerable questions.
+### 10. Multilingual, style-aware commentary
+
+One bounded job per ball **per configured language/style**, cached in `commentary_cache` and broadcast — never one LLM call per fan. Set `COMMENTARY_STYLE=professional|analytical|energetic` and `COMMENTARY_LANGS=en,hi,te`; each variant passes the numeric guard or falls back to a context-aware template in that language.
+
+### 11. Two explicit data modes
+
+`GET /api/config` → `dataMode: "demo" | "external"`. Demo mode runs the built-in simulator with simulated coordinates. External mode (`DATA_MODE=external`, `DATA_PROVIDER_URL`, `DATA_PROVIDER_KEY`) consumes a licensed provider via `src/dataProvider.ts`; if the provider fails, the tick is skipped rather than fabricating a ball. See `docs/DATA_PROVIDERS.md` for Sportmonks/CricAPI/Roanuz evaluation caveats.
 
 ---
 
@@ -214,14 +233,15 @@ Production deployment (Docker + Postgres + Redis + TLS) is in `DEPLOYMENT.md`.
 
 ## Tests and performance
 
-`npm test` runs **42 tests** with Node's built-in test runner (all test files pin `LLM_KEY=''` so the suite is deterministic and offline even when `.env` has a live key):
+`npm test` runs **50 tests** with Node's built-in test runner (all test files pin `LLM_KEY=''` so the suite is deterministic and offline even when `.env` has a live key):
 
 - **Unit:** bucket boundaries, 10/3/0 scoring, first-delivery prediction locking, legal-ball overs and run rate, zero-legal-ball run rate, numeric guardrail, player–stat association guard, rule-based moderation, commentary grounding, chat rate limiter.
 - **Contract:** health, signup/login/roles, admin-only simulate, sequenced balls and `since` replay, WebSocket replay order + live delivery, **50 clients receive one ball in <1 s**, prediction lock (including a wide), duplicate prevention and exact scoring, idempotent settlement, snapshot/pagination, outbox drained, chat 429/422/realtime, grounded Ask + refusal, static PWA served.
 - **Cricket edge cases (`cricket.test.mjs`):** first-ball wide and no-ball, 6 legal + 2 wides, run out on a no-ball, boundary + overthrow, byes/leg-byes/penalty/retired-out, team vs bowler wickets, 10-wicket and over-limit innings endings, innings break/target/win/tie/new cycle, concurrent prediction submissions and prediction-vs-delivery race, **>2000-ball replay ordering**, AI provider outage fallback, both moderation failure policies, Ask quota.
-- **Analytics (`analytics.test.mjs`):** win probability bounds and situation sensitivity, momentum and highlights, cached once-per-ball WS events, grounded analyst answers (win probability, required RR, economy, strike rate, momentum, what-if scenario), context-aware chase commentary, wagon-wheel/pitch-map coordinates, Prometheus `/metrics`.
+- **Analytics (`analytics.test.mjs`):** win probability bounds and situation sensitivity, momentum and highlights, cached once-per-ball WS events, grounded analyst answers, context-aware chase commentary, wagon-wheel/pitch-map coordinates, Prometheus `/metrics`.
+- **Intelligence (`intelligence.test.mjs`):** engineered features, momentum v2 stability, critical moments, player impact, matchups, hypothetical what-if, structured analyst tools, unified endpoints, cached en/hi/te commentary variants, short-lived WebSocket tickets.
 
-`npm run loadtest` ramps progressive stages (`STAGES=50,100,200`) and reports p50/p95/p99 delivery latency, throughput and server memory. Local loopback measurements (see `docs/PERFORMANCE_REPORT.md`): **p99 9 / 9 / 8 ms**, 0 slow clients closed, RSS 70 → 81 MiB. `npm run benchmark` writes `docs/PERFORMANCE_REPORT.md` with OS/Node/network metadata; run it with `BASE_URL=https://<your-host>` against the deployed link before judging. **The 100,000-fan figure is an architectural capacity target, not a measured benchmark.**
+`npm run loadtest` ramps progressive stages (`STAGES=50,100,500,1000,2000...`) and reports p50/p95/p99 delivery latency, throughput and server memory. Local loopback measurements (see `docs/PERFORMANCE_REPORT.md`): **1,000 clients → p99 67 ms, 0 slow clients closed, RSS 144 MiB**. `npm run benchmark` regenerates the report with OS/Node/network metadata; run `BASE_URL=https://<your-host> STAGES=50,100,500,1000 npm run benchmark` against the deployed link. `npm run chaos` verifies graceful degradation when the LLM is unreachable (ball delivery, fallback commentary, both moderation policies, grounded Ask, outbox drained). **The 100,000-fan figure is an architectural capacity target, not a measured benchmark.**
 
 ---
 
@@ -231,7 +251,7 @@ Production deployment (Docker + Postgres + Redis + TLS) is in `DEPLOYMENT.md`.
 The client stores its last `seq` and reconnects with `?since=<seq>`. The server subscribes to the bus *before* taking the replay snapshot and buffers live balls received during replay. It replays `seq > since` in ascending order from Redis Streams → cache → SQL, sends `replay_complete`, then flushes the buffered balls while skipping anything already replayed. Both sides dedup by `seq`. No gap, no reorder, no double.
 
 **Q: How do you stop the AI inventing stats?**
-The model only receives SQL-derived facts for one innings, plus a strict "use only these facts / refuse otherwise" prompt. A numeric post-check rejects any number not in the facts, and a clause-level association check verifies that a number attributed to a player actually belongs to that player's metrics. Commentary is restricted to one ball plus match context and runs in a worker so it cannot delay the live feed.
+The model only receives SQL-derived facts for one innings plus verified tool answers, with a strict "use only these facts / refuse otherwise" prompt. A numeric post-check rejects any number not in the facts, and a clause-level association check verifies that a number attributed to a player belongs to that player's metrics. Hypothetical what-if answers are explicitly labelled model-based. Commentary is restricted to one ball plus a structured match-state object, generated once per ball per language in a worker so it cannot delay the live feed.
 
 **Q: What breaks first at 100,000 fans?**
 Per-process connection/FD/memory limits (~10k–50k sockets per Node instance, ~5 GB of socket state at 100k), before the database or the LLM. Then outbound bandwidth for fan-out, then reconnect storms and LLM rate limits. That is a **capacity model**, not a measured 100k-fan run. Every mitigation is implemented here: multiple stateless instances behind a load balancer with Redis pub/sub + Streams, replay cache and `/snapshot`, bounded queues with slow-client dropping, randomized client backoff, idempotent settlements, leader leases with fencing, and a deterministic AI fallback. Postgres handles the production write load. See `SYSTEM_DESIGN.md` for the model and `docs/PERFORMANCE_REPORT.md` for measured evidence.
@@ -242,7 +262,8 @@ Per-process connection/FD/memory limits (~10k–50k sockets per Node instance, ~
 
 1. **Real AI is active locally:** `GET /api/config` reports `"llm": "openai-compatible", "llmMode": "live"` via gitignored `.env` using OpenRouter `openrouter/free`. For a fresh deployment set `LLM_PROVIDER=openai-compatible`, `LLM_KEY`, `LLM_BASE_URL` and `LLM_MODEL` (see `docs/AI_SETUP.md`). Without a key the app reports `"mock"`; on rate limits/timeouts it falls back to grounded deterministic answers. Rotate any key shared in chat before publishing a repo.
 2. **Admin access for judges:** set `ADMIN_BOOTSTRAP_TOKEN=<secret>` on the host and call `POST /api/auth/admin-bootstrap` once to issue a controlled admin token. There is no public admin registration endpoint.
-3. **Hosted performance evidence:** run `BASE_URL=https://<your-host> npm run benchmark` and include the generated `docs/PERFORMANCE_REPORT.md`.
+3. **Hosted performance evidence:** run `BASE_URL=https://<your-host> STAGES=50,100,500,1000 npm run benchmark` and include the generated `docs/PERFORMANCE_REPORT.md`.
+4. **Honest data labelling:** `/api/config` reports `dataMode: "demo"` (simulated deliveries and coordinates) and `winProbabilityModel`. For real matches configure `DATA_MODE=external` with a licensed provider (`docs/DATA_PROVIDERS.md`); supply historical CSV to `apps/api/ml/train_win_probability.py` to replace the heuristic with a calibrated trained model.
 
 ## Bonus features
 
@@ -252,7 +273,7 @@ Per-process connection/FD/memory limits (~10k–50k sockets per Node instance, ~
 - **AI innings summary** with three highlights when an innings ends (G2).
 - **Win probability, momentum tracker, automatic highlights and Insights tab** (computed once per ball and broadcast).
 - **Interactive wagon wheel and bowling pitch map** from stored delivery coordinates.
-- **Prometheus `/metrics`** endpoint for monitoring.
+- **Prometheus `/metrics`** endpoint for monitoring, **multilingual (en/hi/te) & stylistic commentary**, **what-if simulator**, **critical moments**, **player impact**, **batter-vs-bowler matchups**, and short-lived WebSocket tickets.
 
 ## UX & accessibility
 

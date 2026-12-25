@@ -54,8 +54,8 @@ function registerWeb(app: FastifyInstance) {
 export async function buildServer(options: BuildOptions = {}): Promise<FastifyInstance> {
   await initDb();
   await seed();
-  setCommentaryPublisher((matchId, seq, text) => {
-    bus.publish(matchId, 'commentary', { seq, text });
+  setCommentaryPublisher((matchId, seq, text, lang = 'en', style = 'professional') => {
+    bus.publish(matchId, 'commentary', { seq, text, lang, style });
   });
   setEventPublisher((matchId, type, payload) => bus.publish(matchId, type, payload));
 
@@ -106,12 +106,11 @@ export async function buildServer(options: BuildOptions = {}): Promise<FastifyIn
   registerWeb(app);
 
   app.setErrorHandler((err, _req, reply) => {
-    const status = typeof (err as any).statusCode === 'number' && (err as any).statusCode < 500
-      ? (err as any).statusCode
-      : 500;
+    const code = (err as any).statusCode;
+    const status = typeof code === 'number' && code >= 400 && code <= 599 ? code : 500;
     if (status >= 500) console.error('[error]', err);
     reply.code(status).send({
-      error: status >= 500 ? 'Internal server error' : ((err as any).message || 'Request failed'),
+      error: status !== 503 && status >= 500 ? 'Internal server error' : ((err as any).message || 'Request failed'),
     });
   });
 

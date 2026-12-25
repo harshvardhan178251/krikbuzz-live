@@ -125,6 +125,18 @@ CREATE TABLE IF NOT EXISTS outbox (
   published_at BIGINT
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox(published_at, created_at);
+
+-- Cached commentary variants: generated once per ball per language/style and
+-- broadcast to all fans instead of one LLM call per viewer.
+CREATE TABLE IF NOT EXISTS commentary_cache (
+  match_id TEXT NOT NULL,
+  seq BIGINT NOT NULL,
+  lang TEXT NOT NULL,
+  style TEXT NOT NULL,
+  text TEXT NOT NULL,
+  created_at BIGINT NOT NULL,
+  PRIMARY KEY(match_id, seq, lang, style)
+);
 `;
 
 /** Add columns introduced by the cricket-lifecycle upgrade to existing databases. */
@@ -278,8 +290,8 @@ export async function matchSummary(m: any): Promise<any> {
 
 let eventPublisher: (matchId: string, type: string, payload: any) => void = () => {};
 export function setEventPublisher(fn: (matchId: string, type: string, payload: any) => void) { eventPublisher = fn; }
-let commentaryPublisher: (matchId: string, seq: number, text: string) => void = () => {};
-export function setCommentaryPublisher(fn: (matchId: string, seq: number, text: string) => void) { commentaryPublisher = fn; }
+let commentaryPublisher: (matchId: string, seq: number, text: string, lang?: string, style?: string) => void = () => {};
+export function setCommentaryPublisher(fn: (matchId: string, seq: number, text: string, lang?: string, style?: string) => void) { commentaryPublisher = fn; }
 
 export async function flushOutbox(matchId?: string): Promise<number> {
   const rows = matchId
@@ -394,6 +406,23 @@ export async function getLatestBall(matchId: string): Promise<BallMessage | unde
 export async function setCommentary(matchId: string, seq: number, text: string): Promise<void> {
   await q.execute('UPDATE balls SET commentary=? WHERE match_id=? AND seq=?', [text, matchId, seq]);
   commentaryPublisher(matchId, seq, text);
+}
+
+export async function saveCommentaryVariant(
+  matchId: string, seq: number, lang: string, style: string, text: string
+): Promise<void> {
+  await q.execute(
+    `INSERT INTO commentary_cache (match_id,seq,lang,style,text,created_at) VALUES (?,?,?,?,?,?)
+     ON CONFLICT(match_id,seq,lang,style) DO UPDATE SET text=excluded.text`,
+    [matchId, seq, lang, style, text, Date.now()]
+  );
+  if (lang === 'en') await q.execute('UPDATE balls SET commentary=? WHERE match_id=? AND seq=?', [text, matchId, seq]);
+  commentaryPublisher(matchId, seq, text, lang, style);
+}
+
+export async function getCommentaryVariants(matchId: string, seq: number): Promise<any[]> {
+  const rows = await q.many('SELECT lang, style, text FROM commentary_cache WHERE match_id=? AND seq=?', [matchId, seq]);
+  return rows.map((r) => ({ lang: r.lang, style: r.style, text: r.text }));
 }
 
 /* ------------------------------- predictions ------------------------------ */

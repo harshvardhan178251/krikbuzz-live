@@ -1,5 +1,8 @@
-import { getLlm, MockProvider, type CommentaryContext } from './ai.js';
-import { setCommentary, saveInningsSummary, type Facts } from './db.js';
+import { getLlm, llmComplete, MockProvider, type CommentaryContext, REFUSAL, guardAnswer } from './ai.js';
+import { saveCommentaryVariant, saveInningsSummary, type Facts } from './db.js';
+import { config } from './config.js';
+import { buildCommentarySystem, buildCommentaryUser, renderCommentaryFallback,
+  type CommentaryLang, type CommentaryStyle, type StructuredMatchState } from './commentary.js';
 import { bus } from './bus.js';
 import type { BallMessage } from './contracts.js';
 
@@ -60,17 +63,36 @@ class WorkQueue {
 export const aiQueue = new WorkQueue(2, 200);
 const mock = new MockProvider();
 
-export function enqueueCommentary(matchId: string, ball: BallMessage, context?: CommentaryContext) {
-  aiQueue.push(async () => {
-    let text: string;
-    try {
-      text = await getLlm().commentary(ball, context);
-    } catch (err) {
-      console.warn('[jobs] LLM commentary failed, using deterministic fallback:', (err as Error).message);
-      text = await mock.commentary(ball, context);
-    }
-    await setCommentary(matchId, ball.seq, text);
-  });
+export type CommentaryJob = {
+  ball: BallMessage;
+  state: StructuredMatchState;
+};
+
+/**
+ * Generate commentary ONCE per ball per configured language/style, cache it in
+ * commentary_cache and broadcast the cached versions — never one LLM call per fan.
+ */
+export function enqueueCommentary(matchId: string, job: CommentaryJob) {
+  const { ball, state } = job;
+  const context: CommentaryContext = {
+    innings: state.innings, target: state.target, requiredRuns: state.requiredRuns,
+    requiredRunRate: state.requiredRunRate, ballsRemaining: state.ballsRemaining,
+    wicketsRemaining: state.wicketsRemaining, phase: state.phase,
+  };
+  const style = (config.commentaryStyle || 'professional') as CommentaryStyle;
+  for (const lang of config.commentaryLangs) {
+    aiQueue.push(async () => {
+      let text: string;
+      try {
+        const raw = await llmComplete(buildCommentarySystem(style, lang as CommentaryLang), buildCommentaryUser(ball, state));
+        const guarded = guardAnswer(raw, { ball, state });
+        text = guarded === REFUSAL ? renderCommentaryFallback(ball, state, style, lang as CommentaryLang) : guarded;
+      } catch {
+        text = renderCommentaryFallback(ball, state, style, lang as CommentaryLang);
+      }
+      await saveCommentaryVariant(matchId, ball.seq, lang, style, text);
+    });
+  }
 }
 
 export function enqueueInningsSummary(matchId: string, innings: number, facts: Facts | null) {

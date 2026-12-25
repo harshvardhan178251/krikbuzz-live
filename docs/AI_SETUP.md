@@ -45,10 +45,10 @@ curl http://localhost:3000/api/config
 
 ## Failure behaviour
 
-- **Commentary:** one bounded-queue job per ball receives the ball plus match context (target, required runs, balls left, phase). On timeout/error (`LLM_TIMEOUT_MS`, default 9 s), it retries twice then writes a deterministic ball-derived line. Ball delivery is never delayed.
+- **Commentary:** one bounded-queue job **per ball per configured language** (`COMMENTARY_LANGS=en,hi,te`) receives the ball plus a structured match-state object (target, required runs/RR, balls/wickets left, win probability, momentum, phase) and a style prompt (`COMMENTARY_STYLE=professional|analytical|energetic`). Variants are cached in `commentary_cache` and broadcast — never one LLM call per fan. On timeout/error (`LLM_TIMEOUT_MS`, default 9 s), a context-aware deterministic template in that language is used. Ball delivery is never delayed.
 - **Moderation:** rules run first. If the AI provider fails, `MODERATION_FAILURE_POLICY=rules-fallback` (default) allows rule-clean messages with `isFlagged=true`; `strict` fails closed with HTTP 503. Test both policies before judging.
-- **Ask / Match Analyst / summaries:** strict prompt + SQL-derived facts (including `derived` metrics: strike rate, economy, required run rate, win probability, momentum, two-wicket what-if) + numeric post-check + player–stat association check; unsupported claims return *"I don't have that data for this match."* Ask is rate-limited per user/IP (`AI_ASK_RATE_LIMIT`, default 20/min).
-- **Win probability / momentum / highlights:** computed deterministically by `src/analytics.ts` from stored ball data, not by the LLM. The model is labelled `resource-logistic-v1`, not a trained ML model.
+- **Ask / Match Analyst / summaries:** `analystTools.ts` resolves SQL/model tools into a verified grounded answer; the live LLM receives that answer as ground truth and must not contradict it. Strict prompt + SQL-derived facts + numeric post-check + player–stat association check; hypotheticals are labelled `[Model-based scenario]`, and unsupported claims return *"I don't have that data for this match."* Ask is rate-limited per user/IP (`AI_ASK_RATE_LIMIT`, default 20/min).
+- **Win probability / momentum / highlights:** computed deterministically by the unified `src/intelligence.ts` engine from stored ball data, not by the LLM. Default model is `resource-logistic-v2`; a calibrated `trained-logistic-v1+blend` activates when `apps/api/ml/model.json` is supplied from real historical data.
 
 ## Judge-facing admin access
 

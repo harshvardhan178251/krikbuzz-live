@@ -10,12 +10,18 @@ import {
   getLeaderboard, getOverPredictions, getOverRunTotal, insertChat, listChat,
   buildFacts, getInningsSummary, getSnapshot, getOutboxPendingCount, upsertAdmin, getAllBalls,
 } from './db.js';
-import { hashPassword, verifyPassword, signToken, authenticate, requireAdmin, requestUser } from './auth.js';
+import { hashPassword, verifyPassword, signToken, signWsTicket, authenticate, requireAdmin, requestUser } from './auth.js';
 import { rateLimiter } from './ratelimit.js';
 import { getLlm, moderateWithPolicy, llmMode } from './ai.js';
 import { bus } from './bus.js';
 import { recordBall, getSimulatorHealth, simulatorState } from './simulator.js';
-import { getAnalytics } from './analyticsService.js';
+import { getAnalytics, ensureIntelligence, exploreWhatIf } from './analyticsService.js';
+import { getIntelligence } from './intelligenceService.js';
+import { getCommentaryVariants } from './db.js';
+import { COMMENTARY_LANGS, COMMENTARY_STYLES } from './commentary.js';
+import { dataMode } from './dataProvider.js';
+import { getTrainedModel } from './intelligence.js';
+import { runAnalystTool } from './analystTools.js';
 import { inc, renderMetrics } from './metrics.js';
 import { queueStats } from './jobs.js';
 import { socketStats } from './ws.js';
@@ -46,6 +52,10 @@ export function registerRoutes(app: FastifyInstance) {
 
   /* --------------------------------- auth ---------------------------------- */
   app.post('/api/auth/signup', async (req, reply) => {
+    const signupLimit = await rateLimiter.check(`signup:${req.ip}`, 10, 600_000);
+    if (!signupLimit.allowed) {
+      return reply.code(429).send({ error: 'Too many signups from this address — try again later' });
+    }
     const body = parse(signupSchema, req.body);
     const email = body.email.toLowerCase();
     if (await getUserByEmail(email)) {
@@ -66,6 +76,11 @@ export function registerRoutes(app: FastifyInstance) {
 
   app.get('/api/auth/me', { preHandler: authenticate }, async (req) => {
     return { user: requestUser(req) };
+  });
+
+  app.post('/api/ws-ticket', { preHandler: authenticate }, async (req) => {
+    const user = requestUser(req)!;
+    return { ticket: signWsTicket(user), expiresInSeconds: 60 };
   });
 
   // Controlled judge/admin bootstrap: disabled unless ADMIN_BOOTSTRAP_TOKEN is
@@ -127,6 +142,12 @@ export function registerRoutes(app: FastifyInstance) {
     demoMatchId: 'demo',
     llm: getLlm().name,
     llmMode: llmMode(),
+    dataMode: dataMode(),
+    commentaryStyles: COMMENTARY_STYLES,
+    commentaryLanguages: COMMENTARY_LANGS,
+    activeCommentaryStyle: config.commentaryStyle,
+    activeCommentaryLanguages: config.commentaryLangs,
+    winProbabilityModel: getTrainedModel()?.name ?? 'resource-logistic-v2',
     adminSeedEnabled: config.adminSeedEnabled,
     moderationFailurePolicy: config.llm.moderationFailurePolicy,
     rateLimit: { chatMessages: 5, windowSeconds: 10, askPerMinute: config.aiAskRateLimit },
@@ -229,11 +250,20 @@ export function registerRoutes(app: FastifyInstance) {
     }
     const facts = await buildFacts(id);
     if (!facts) throw Object.assign(new Error('No data available for this match'), { statusCode: 404 });
-    const analytics = await getAnalytics(id);
-    const enriched = { ...facts, derived: analytics?.derived ?? null };
+    const intel = await ensureIntelligence(id);
+    const tool = runAnalystTool(body.question, facts, intel);
+    const enriched = {
+      ...facts,
+      derived: intel?.derived ?? null,
+      analystTool: tool?.answer ?? null,
+      hypothetical: tool?.hypothetical ?? false,
+    };
     const answer = await getLlm().ask(body.question, enriched);
     inc('ask_requests');
-    return { answer, asOfSeq: facts.lastBallSeq, model: getLlm().name };
+    return {
+      answer, asOfSeq: facts.lastBallSeq, model: getLlm().name,
+      tool: tool?.tool ?? 'llm', hypothetical: tool?.hypothetical ?? false,
+    };
   });
 
   /* --------------------------- analytics endpoints -------------------------- */
@@ -281,6 +311,61 @@ export function registerRoutes(app: FastifyInstance) {
     await requireMatch(id);
     const a = await getAnalytics(id);
     return { asOfSeq: a?.asOfSeq ?? 0, highlights: a?.highlights ?? [] };
+  });
+
+  /* ------------------- unified cricket intelligence endpoints --------------- */
+  app.get('/api/matches/:id/intelligence', async (req) => {
+    const { id } = req.params as { id: string };
+    await requireMatch(id);
+    return { intelligence: await ensureIntelligence(id) };
+  });
+
+  app.get('/api/matches/:id/matchups', async (req) => {
+    const { id } = req.params as { id: string };
+    await requireMatch(id);
+    return { matchups: getIntelligence()?.matchups ?? (await ensureIntelligence(id))?.matchups ?? [] };
+  });
+
+  app.get('/api/matches/:id/player-impact', async (req) => {
+    const { id } = req.params as { id: string };
+    await requireMatch(id);
+    return { playerImpact: getIntelligence()?.playerImpact ?? (await ensureIntelligence(id))?.playerImpact ?? [] };
+  });
+
+  app.get('/api/matches/:id/critical-moments', async (req) => {
+    const { id } = req.params as { id: string };
+    await requireMatch(id);
+    return { criticalMoments: getIntelligence()?.criticalMoments ?? (await ensureIntelligence(id))?.criticalMoments ?? [] };
+  });
+
+  const whatIfSchema = z.object({
+    runs: z.coerce.number().int().min(-50).max(200).optional(),
+    wickets: z.coerce.number().int().min(0).max(10).optional(),
+    balls: z.coerce.number().int().min(0).max(120).optional(),
+    label: z.string().trim().max(120).optional(),
+  });
+  app.post('/api/matches/:id/what-if', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    await requireMatch(id);
+    const body = whatIfSchema.safeParse(req.body ?? {});
+    if (!body.success) return reply.code(400).send({ error: 'Invalid scenario' });
+    await ensureIntelligence(id);
+    const scenario = exploreWhatIf(id, body.data);
+    if (!scenario) return reply.code(503).send({ error: 'Intelligence not initialised yet' });
+    inc('whatif_requests');
+    return { scenario };
+  });
+
+  app.get('/api/matches/:id/commentary/styles', async () => ({
+    styles: COMMENTARY_STYLES, languages: COMMENTARY_LANGS,
+    activeStyle: config.commentaryStyle, activeLanguages: config.commentaryLangs,
+    mode: 'once-per-ball-per-language-cached',
+  }));
+
+  app.get('/api/matches/:id/commentary/:seq', async (req) => {
+    const { id, seq } = req.params as { id: string; seq: string };
+    await requireMatch(id);
+    return { seq: Number(seq), variants: await getCommentaryVariants(id, Number(seq)) };
   });
 
   /* -------------------------------- summaries ------------------------------ */

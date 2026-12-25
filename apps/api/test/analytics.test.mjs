@@ -161,7 +161,7 @@ test('context-aware commentary explains chase pressure', async () => {
     await new Promise((r) => setTimeout(r, 10));
   }
   const line = ws.messages.find((m) => m.type === 'commentary' && m.seq === b.body.ball.seq)?.text ?? '';
-  assert.match(line, /needed from .* balls/);
+  assert.match(line, /needs \d+ from \d+ balls/);
   ws.socket.close();
 });
 

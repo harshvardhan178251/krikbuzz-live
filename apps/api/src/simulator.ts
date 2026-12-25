@@ -8,8 +8,9 @@ import {
 } from './db.js';
 import { bucketForRuns } from './scorecard.js';
 import { refreshAnalytics, getCachedAnalytics } from './analyticsService.js';
-import type { CommentaryContext } from './ai.js';
+import { getIntelligence } from './intelligenceService.js';
 import { inc } from './metrics.js';
+import { dataMode, fetchExternalDelivery } from './dataProvider.js';
 import { classifyDelivery, generateCoordinates, inningsTeams, matchResult, type DeliverySpec, type ExtraType, type WicketType } from './cricket.js';
 import type { BallMessage } from './contracts.js';
 
@@ -119,18 +120,17 @@ export async function recordBall(matchId = DEMO_MATCH_ID, force?: ForcedBall): P
   }
 
   const updated = await getInningsStats(matchId, cycle, innings);
-  const cached = getCachedAnalytics(matchId)?.derived;
-  const targetNow = match.target === null || match.target === undefined ? null : Number(match.target);
-  const context: CommentaryContext = {
-    innings,
-    target: targetNow,
-    requiredRuns: targetNow === null ? null : Math.max(0, targetNow - updated.runs),
-    requiredRunRate: cached?.requiredRunRate ?? null,
+  const commentaryState = getIntelligence()?.commentaryContext ?? {
+    innings, target: match.target === null || match.target === undefined ? null : Number(match.target),
+    requiredRuns: null, requiredRunRate: null, currentRunRate: 0,
     ballsRemaining: Math.max(0, config.inningsBalls - updated.legal),
     wicketsRemaining: Math.max(0, 10 - updated.wickets),
-    phase: updated.legal <= 12 ? 'powerplay' : updated.legal >= config.inningsBalls - 12 ? 'death' : 'middle',
+    winProbability: { teamA: 50, teamB: 50, model: 'unknown' },
+    momentum: { score: 0, label: 'Balanced', recentRunRate: 0 },
+    phase: updated.legal <= 12 ? 'powerplay' as const : updated.legal >= config.inningsBalls - 12 ? 'death' as const : 'middle' as const,
+    headline: null,
   };
-  enqueueCommentary(matchId, ball, context);
+  enqueueCommentary(matchId, { ball, state: commentaryState });
 
   const facts = await buildFacts(matchId, innings, cycle);
   const overLimit = config.inningsBalls;
@@ -232,7 +232,13 @@ export async function simulatorTick(matchId = DEMO_MATCH_ID): Promise<void> {
     return;
   }
   if (match.status === 'live') {
-    await recordBall(matchId);
+    if (dataMode() === 'external') {
+      const delivery = await fetchExternalDelivery(matchId);
+      if (!delivery) return; // never invent a ball in real-match mode
+      await recordBall(matchId, delivery);
+    } else {
+      await recordBall(matchId);
+    }
   }
 }
 

@@ -77,6 +77,10 @@ Set `CORS_ORIGIN=https://live.example.com` when the UI is served from a differen
 | `CORS_ORIGIN` | empty | comma-separated origins; empty = same-origin only in prod |
 | `API_RATE_LIMIT` | `300` | POST requests per IP per minute; GET reads are unlimited |
 | `AI_ASK_RATE_LIMIT` | `20` | Ask requests per user/IP per minute |
+| `COMMENTARY_STYLE` | `professional` | `professional`, `analytical` or `energetic` |
+| `COMMENTARY_LANGS` | `en` | comma-separated `en,hi,te`; one cached generation per ball per language |
+| `DATA_MODE` | `demo` | `demo` simulator or `external` licensed provider (`docs/DATA_PROVIDERS.md`) |
+| `DATA_PROVIDER_URL` / `DATA_PROVIDER_KEY` | empty | real-match delivery feed (external mode) |
 | `SIMULATOR_ENABLED` / `SIM_INTERVAL_MS` | `true` / `2800` | demo ball cadence |
 | `INNINGS_BALLS` | `36` | legal balls per innings (over limit) |
 | `INNINGS_BREAK_MS` / `MATCH_END_HOLD_MS` | `5000` / `10000` | duration of innings break and result display before next demo cycle |
@@ -107,7 +111,8 @@ For production PostgreSQL, use `pg_dump -Fc` (or managed automated snapshots). R
 - Liveness: `GET /api/health`
 - Prometheus metrics: `GET /metrics` (scrape with Prometheus/Grafana)
 - Runtime state: `GET /api/stats` (uptime, DB driver, Redis status, simulator lease/health/watchdog, socket and slow-client counts, AI queue depth, outbox backlog, heap/RSS memory)
-- Contract, cricket and analytics suite: `npm test` (42 tests)
+- Contract, cricket, analytics and intelligence suite: `npm test` (50 tests)
+- Chaos/AI-outage check: `npm run chaos`
 - Progressive fan-out SLA: `npm run loadtest` (`STAGES=50,100,200`, reports p50/p95/p99 latency, throughput and memory)
 - Container healthcheck uses `/api/health` and `restart: unless-stopped` provides automatic restart; on boot the simulator logs the restored `seq` from persistent storage.
 
@@ -122,12 +127,18 @@ Log lines are prefixed `[bus]`, `[ai]`, `[sim]`, `[jobs]`, `[error]` so you can 
 - Body limit, POST-per-IP rate limit, chat sliding-window limit, WebSocket payload cap, slow-client eviction.
 - Hybrid (rules + AI) moderation before chat is stored or broadcast; numeric and player–stat association guardrails on AI answers.
 - Run behind TLS; never expose Redis or the SQLite file publicly.
+- Short-lived 60 s WebSocket tickets via `POST /api/ws-ticket` (the client uses these instead of a long-lived JWT in the URL); IP-based signup limit (10 per 10 min).
+- Historical ball tables are indexed on `(match_id, cycle, seq)`; partition by `match_id`/date and move cold data to read replicas as history grows.
 
 ## 8b. Judge setup: real AI and controlled admin access
 
 See `docs/AI_SETUP.md`. Configure `LLM_PROVIDER=openai-compatible`, `LLM_KEY` and `LLM_BASE_URL` so `/api/config` reports `"llmMode": "live"`; the deterministic mock remains the fallback. Set `ADMIN_BOOTSTRAP_TOKEN` to a host secret and issue one judge admin account via `POST /api/auth/admin-bootstrap` with `{"bootstrapToken":"...","email":"...","password":"..."}` (12+ char password). No public admin registration endpoint exists.
 
 To produce hosted performance evidence, run `BASE_URL=https://<your-host> npm run benchmark` from outside the server network; this writes `docs/PERFORMANCE_REPORT.md` with environment metadata and p50/p95/p99 figures. The 100k-fan number is a capacity model, not a measured benchmark.
+
+## 8c. Win probability model calibration
+
+The default `resource-logistic-v2` model is a transparent heuristic on engineered features. To activate a genuinely trained model, provide a historical match-state CSV (no synthetic data) and run `apps/api/ml/train_win_probability.py`; it reports log loss, Brier score, accuracy and calibration bins on a chronological train/test split and writes `model.json`. Copy it to `apps/api/ml/model.json` — the engine loads it on startup, blends it with the resource model and reports `trained-logistic-v1+blend` in `/api/config`.
 
 ## 9. Rollback
 

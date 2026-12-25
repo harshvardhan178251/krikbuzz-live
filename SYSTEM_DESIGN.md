@@ -4,11 +4,12 @@
 
 | Requirement | Target | How it is enforced |
 |---|---|---|
-| Live ball to every fan | < 1 s for 50+ clients | In-process bus publish in the same tick; measured p99 9 / 9 / 8 ms at 50 / 100 / 200 clients (local loopback) |
+| Live ball to every fan | < 1 s for 50–1,000 clients | In-process bus publish in the same tick; measured p99 **67 ms at 1,000 clients**, 0 slow-client evictions (local loopback; see `docs/PERFORMANCE_REPORT.md`) |
 | No missed ball on reconnect | 100 % replay, ordered | `since` checkpoint + subscribe-before-replay + Redis Stream/cache/SQL replay + seq dedup |
 | Correct scorecard | exact to the ball | Atomic seq + per-ball running totals stored with separate batter/extra/legal/wicket fields |
 | AI must not block feed | 0 ms on hot path | Transactional outbox publish, then bounded async work queue for commentary |
-| AI must not invent stats | hard guardrail | SQL facts + strict prompt + numeric post-check + player–stat association check + refusal |
+| AI must not invent stats | hard guardrail | SQL facts + verified analyst tools + strict prompt + numeric post-check + player–stat association check + refusal; hypotheticals labelled model-based |
+| Unified intelligence | computed once per ball | Engineered features → win probability v2, momentum v2, critical moments, player impact, matchups, what-if; cached and broadcast, never per-fan inference |
 | Always-on demo | ≥1 ball / 3 s forever | Fenced Redis leader lease, watchdog, persistent state restoration, auto-restart |
 
 ## 2. Architecture and one-ball data flow
@@ -133,13 +134,25 @@ This is a deliberate CQRS-ish split: the write model is the ball/outbox tables; 
 
 | Feature | Design | Honest caveat |
 |---|---|---|
-| Win probability | `resource-logistic-v1`: logistic function of runs, wickets, balls left, target and required RR; computed **once per ball**, cached and broadcast as `win_probability` | Transparent heuristic from live data, **not** a trained model on fabricated historical T20/ODI data |
+| Win probability | `resource-logistic-v2`: engineered features (recent 6/12 RR, partnership, pressure, wickets/balls left) blended with optional `apps/api/ml/model.json`; computed **once per ball**, cached and broadcast | Transparent heuristic by default, **not** a trained model on fabricated historical data; real training pipeline in `apps/api/ml/` |
 | Momentum | Rolling 12-delivery RR vs innings baseline + boundaries, dots and wickets; -100…+100 score and sparkline series | Descriptive, not predictive |
 | Match Analyst | SQL-derived `derived` metrics (strike rate, economy, required RR, win probability, momentum, two-wicket what-if) added to grounded facts; numeric + association guardrails still enforced | What-if is a deterministic recomputation from current stored state |
 | Context-aware commentary | One commentary job per ball with ball data + match context; cached in `balls.commentary` and broadcast once to every fan | Never one LLM call per fan |
 | Automatic highlights | Event-derived wickets, boundary streaks, milestones and momentum swings | Stored events only |
 | Wagon wheel & pitch map | Per-delivery `shot_x/shot_y` and `pitch_x/pitch_y` stored on the ball row and rendered as SVG | Simulated coordinates for the demo feed, not real ball-tracking data |
 | Prometheus `/metrics` | Counter + gauge exposition with queue depth, slow clients, outbox backlog, analytics watermark, memory | Lightweight built-in instrumentation; swap in OpenTelemetry + Grafana for multi-service production |
+
+## 7e. Intelligence engine & realism upgrades
+
+| Upgrade | Implementation | Honest caveat |
+|---|---|---|
+| Win probability v2 | Engineered features (`recent6/12 RR`, partnership, pressure index, wickets/balls remaining) blended with an optional trained model loaded from `apps/api/ml/model.json` | Still heuristic by default; `apps/api/ml/train_win_probability.py` trains/calibrates on a real historical CSV with chronological split, log loss, Brier score and calibration bins — no synthetic training data |
+| Momentum v2 | Weighted 6-ball / 12-ball / innings baseline plus match situation and wickets | Descriptive, not predictive |
+| Tool-based Match Analyst | `analystTools.ts` SQL/model tools provide verified answers; LLM must not contradict them; deterministic fallback when provider fails | Hypothetical answers are labelled `[Model-based scenario]` |
+| Multilingual / styled commentary | `commentary_cache(match,seq,lang,style)`; one generation per ball per language, cached and broadcast; en/hi/te + professional/analytical/energetic | Fallback templates are deterministic but context-aware |
+| Critical moments, impact, matchups, what-if | `intelligence.ts`: probability-swing turning points, phase-weighted impact score, batter-vs-bowler sample sizes, hypothetical scenario recalculation | What-if is deterministic model-based, not a fact |
+| Two data modes | `dataMode()` in `dataProvider.ts` (`demo` / `external`); in external mode a failed provider tick is skipped, never fabricated | Real providers (Sportmonks/CricAPI/Roanuz) require licences; ball-tracking coordinates may not be included — see `docs/DATA_PROVIDERS.md` |
+| Security / ops | 60 s WebSocket tickets (`POST /api/ws-ticket`), IP signup limit (10 / 10 min), stale-data banner, `npm run chaos` provider-outage test | 1 MB socket buffer cap is a guard, not a substitute for outbound bandwidth measurement |
 
 ## 8. Next order of magnitude
 

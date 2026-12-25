@@ -73,6 +73,11 @@ export const config = {
   corsOrigin: process.env.CORS_ORIGIN || '',
   apiRateLimit: intEnv('API_RATE_LIMIT', 300),
   aiAskRateLimit: intEnv('AI_ASK_RATE_LIMIT', 20),
+  commentaryLangs: (process.env.COMMENTARY_LANGS || 'en').split(',').map((s) => s.trim()).filter(Boolean),
+  commentaryStyle: (process.env.COMMENTARY_STYLE || 'professional').toLowerCase(),
+  dataMode: (process.env.DATA_MODE || 'demo').toLowerCase(),
+  dataProviderUrl: process.env.DATA_PROVIDER_URL || '',
+  dataProviderKey: process.env.DATA_PROVIDER_KEY || '',
   adminBootstrapToken: process.env.ADMIN_BOOTSTRAP_TOKEN || '',
   logLevel: process.env.LOG_LEVEL || 'info',
   llm: {

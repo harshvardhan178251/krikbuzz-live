@@ -158,6 +158,8 @@ export class MockProvider implements LlmProvider {
   }
 
   async ask(question: string, facts: Facts): Promise<string> {
+    const tool = (facts as any).analystTool;
+    if (typeof tool === 'string' && tool.length) return verifyStructuredFacts(tool, facts);
     const q = question.toLowerCase();
     const s = facts.score;
     const d = (facts as any).derived;
@@ -229,6 +231,9 @@ export class MockProvider implements LlmProvider {
 class OpenAiCompatibleProvider implements LlmProvider {
   readonly name = 'openai-compatible';
 
+  /** Public entry used by llmComplete; same retry/backoff policy. */
+  completePublic(system: string, user: string): Promise<string> { return this.complete(system, user); }
+
   private async complete(system: string, user: string, attempt = 0): Promise<string> {
     const controller = new AbortSignalTimeout(config.llm.timeoutMs);
     const response = await fetch(`${config.llm.baseUrl.replace(/\/$/, '')}/chat/completions`, {
@@ -293,13 +298,19 @@ class OpenAiCompatibleProvider implements LlmProvider {
 
   async ask(question: string, facts: Facts): Promise<string> {
     try {
+      const toolAnswer = (facts as any).analystTool;
+      const groundedHint = toolAnswer
+        ? `\nA verified SQL/model tool answer is available: "${toolAnswer}". Use these exact facts and numbers; do not contradict them.`
+        : '';
       const answer = await this.complete(
         `You are a cricket Match Analyst. Answer using ONLY the FACTS JSON below. ` +
         `FACTS.derived contains precomputed, SQL-grounded metrics: winProbability, requiredRunRate, ` +
         `momentum, batters[].strikeRate, bowlers[].economy, ballsRemaining, and scenario.twoWicketsLost. ` +
         `Use those exact values when relevant. Never invent, guess, estimate or calculate any number ` +
         `not explicitly present in FACTS. Attribute numbers only to the player they belong to. ` +
-        `Be concise (one or two sentences). If FACTS genuinely cannot answer, reply exactly: ${REFUSAL}`,
+        `Label hypothetical scenario answers as model-based, not match facts. ` +
+        `Be concise (one or two sentences). If FACTS genuinely cannot answer, reply exactly: ${REFUSAL}` +
+        groundedHint,
         `FACTS: ${JSON.stringify(facts)}\nQUESTION: ${question}`
       );
       const guarded = verifyStructuredFacts(answer, facts);
@@ -342,6 +353,15 @@ class AbortSignalTimeout {
 }
 
 const mock = new MockProvider();
+
+/** Raw REST completion for specialized prompts (commentary styles/languages). */
+export async function llmComplete(system: string, user: string): Promise<string> {
+  if (!config.llm.key || config.llm.provider !== 'openai-compatible') {
+    throw new Error('Live LLM provider not configured');
+  }
+  const provider = getLlm() as OpenAiCompatibleProvider;
+  return provider.completePublic(system, user);
+}
 
 let provider: LlmProvider | null = null;
 export function getLlm(): LlmProvider {

@@ -35,7 +35,7 @@
           <h1 id="match-title" class="match-title">India vs Australia</h1>
           <p class="match-sub" id="match-sub">Loading match…</p>
         </div>
-        <div class="live-pill" aria-hidden="true"><span></span> LIVE</div>
+        <div class="live-pill" id="live-pill" aria-hidden="true"><span></span> LIVE</div>
       </div>
 
       <div class="scoreline" aria-live="polite" aria-atomic="true">
@@ -184,6 +184,30 @@
           </div>
         </div>
         <div class="card">
+          <div class="card-head"><h3>What-if simulator</h3><span class="hint">Model-based scenarios</span></div>
+          <div class="whatif-controls">
+            <label>Runs <input id="whatif-runs" type="number" value="0" min="-50" max="200" /></label>
+            <label>Wickets <input id="whatif-wickets" type="number" value="2" min="0" max="10" /></label>
+            <label>Balls <input id="whatif-balls" type="number" value="0" min="0" max="120" /></label>
+            <button id="whatif-run" class="btn btn--primary btn--sm" type="button">Simulate</button>
+          </div>
+          <p id="whatif-result" class="fine-print" aria-live="polite">Explore hypothetical situations. Results are labelled model-based scenarios, not match facts.</p>
+        </div>
+        <div class="visual-grid">
+          <div class="card">
+            <div class="card-head"><h3>Critical moments</h3></div>
+            <ul id="critical-moments" class="highlights"></ul>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Player impact</h3><span class="hint">Context-aware</span></div>
+            <ul id="player-impact" class="highlights"></ul>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Batter vs bowler matchups</h3><span class="hint">Sample size shown</span></div>
+          <ul id="matchups" class="highlights"></ul>
+        </div>
+        <div class="card">
           <div class="card-head"><h3>Automatic highlights</h3></div>
           <ul id="highlights" class="highlights"></ul>
           <div id="highlights-empty" class="empty" hidden><p>No highlights yet.</p></div>
@@ -205,6 +229,10 @@
         </div>
       </section>
     </main>
+
+    <div id="stale-banner" class="stale-banner" role="status" aria-live="polite" hidden>
+      Waiting for the next delivery — score may be stale.
+    </div>
 
     <footer class="footer">
       <span>Krikbuzz Live · real-time match centre</span>

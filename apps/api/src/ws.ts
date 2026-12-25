@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { bus, type Envelope } from './bus.js';
-import { userFromToken, tokenFromAnywhere } from './auth.js';
+import { userFromToken, userFromWsTicket, tokenFromAnywhere } from './auth.js';
 import { getMatch, matchSummary, getBallsAfter, getLatestBall, getLeaderboard } from './db.js';
 import { DEMO_MATCH_ID } from './config.js';
 import type { BallMessage } from './contracts.js';
@@ -24,11 +24,12 @@ export async function registerWebSocket(app: FastifyInstance) {
 
     const matchId = url.searchParams.get('matchId') || DEMO_MATCH_ID;
     const rawSince = url.searchParams.get('since');
+    const ticket = url.searchParams.get('ticket');
     const token = tokenFromAnywhere(req as any, url);
-    const user = await userFromToken(token);
+    const user = ticket ? await userFromWsTicket(ticket) : await userFromToken(token);
 
-    if (token && !user) {
-      try { ws.send(JSON.stringify({ type: 'error', error: 'Invalid token' })); } catch {}
+    if ((ticket || token) && !user) {
+      try { ws.send(JSON.stringify({ type: 'error', error: 'Invalid token or ticket' })); } catch {}
       ws.close(4401, 'Invalid token');
       return;
     }

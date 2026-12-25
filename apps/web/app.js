@@ -24,6 +24,8 @@
     winProbability: null,
     momentum: null,
     highlights: [],
+    intelligence: null,
+    lastBallAt: Date.now(),
     ws: null,
     reconnectDelay: 500,
     caughtUp: false,
@@ -69,13 +71,20 @@
     $('connection-text').textContent = text;
   }
 
-  function connect() {
+  async function connect() {
     if (state.ws && (state.ws.readyState === 0 || state.ws.readyState === 1)) return;
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = new URL(`${proto}//${location.host}/ws`);
     url.searchParams.set('matchId', MATCH_ID);
     url.searchParams.set('since', String(state.lastSeq));
-    if (state.token) url.searchParams.set('token', state.token);
+    // Prefer a short-lived WS ticket over putting the long-lived JWT in the URL.
+    if (state.token) {
+      try {
+        const t = await api('/api/ws-ticket', { method: 'POST' });
+        if (t.ticket) url.searchParams.set('ticket', t.ticket);
+        else url.searchParams.set('token', state.token);
+      } catch { url.searchParams.set('token', state.token); }
+    }
 
     setConnection('connecting', 'CONNECTING');
     let ws;
@@ -120,6 +129,7 @@
       case 'ball': {
         if (msg.seq <= state.lastSeq) return; // dedup replay/live overlap
         state.lastSeq = msg.seq;
+        state.lastBallAt = Date.now();
         localStorage.setItem(LS.seq, String(msg.seq));
         localStorage.setItem(LS.score, JSON.stringify(msg.scoreboard));
         state.balls.push(msg);
@@ -171,6 +181,15 @@
         break;
       case 'wicket':
         break; // handled on the ball message itself
+      case 'intelligence':
+        state.intelligence = msg;
+        state.winProbability = msg.winProbability;
+        state.momentum = msg.momentum;
+        if (msg.criticalMoments) state.intelligence.criticalMoments = msg.criticalMoments;
+        renderWinProbability();
+        renderMomentum();
+        renderIntelligencePanels();
+        break;
       case 'win_probability':
         state.winProbability = msg;
         renderWinProbability();
@@ -414,6 +433,59 @@
     }
   }
 
+  function renderList(nodeId, items, formatter) {
+    const node = $(nodeId);
+    if (!node) return;
+    node.replaceChildren();
+    for (const item of items || []) {
+      const li = el('li');
+      li.appendChild(el('span', 'hl-type', item.tag));
+      li.appendChild(el('span', '', item.text));
+      node.appendChild(li);
+    }
+  }
+
+  function renderIntelligencePanels() {
+    const intel = state.intelligence;
+    if (!intel) return;
+    renderList('critical-moments', (intel.criticalMoments || []).map((m) => ({
+      tag: m.type.replace('_', ' '), text: m.text,
+    })));
+    renderList('player-impact', (intel.playerImpact || []).slice(0, 6).map((p) => ({
+      tag: `${p.impact} pts`,
+      text: `${p.name} (${p.role}) — ${p.role === 'batter' ? `${p.runs} runs · SR ${p.strikeRate}` : `${p.wickets} wickets · econ ${p.economy}`}`,
+    })));
+    renderList('matchups', (intel.matchups || []).slice(0, 6).map((m) => ({
+      tag: m.sampleSize,
+      text: `${m.batter} vs ${m.bowler}: ${m.runs} runs / ${m.balls} balls, SR ${m.strikeRate}, ${m.dismissals} dismissals`,
+    })));
+  }
+
+  async function runWhatIf() {
+    const body = {
+      runs: Number($('whatif-runs').value || 0),
+      wickets: Number($('whatif-wickets').value || 0),
+      balls: Number($('whatif-balls').value || 0),
+      label: 'Fan what-if scenario',
+    };
+    const box = $('whatif-result');
+    box.textContent = 'Recalculating model-based scenario…';
+    try {
+      const res = await api(`/api/matches/${MATCH_ID}/what-if`, { method: 'POST', body: JSON.stringify(body) });
+      const s = res.scenario;
+      box.textContent = `[Model-based scenario] ${s.label}: batting win probability ${s.projected.forBatting}% (${s.delta >= 0 ? '+' : ''}${s.delta} pts vs current ${s.baseline}%).`;
+    } catch (err) {
+      box.textContent = err.message;
+    }
+  }
+
+  function checkStale() {
+    const age = Date.now() - state.lastBallAt;
+    const stale = navigator.onLine && age > 15000;
+    $('stale-banner').hidden = !stale;
+    $('live-pill').classList.toggle('is-stale', stale);
+  }
+
   function renderChat() {
     const log = $('chat-log');
     log.replaceChildren();
@@ -472,16 +544,16 @@
   async function loadAll() {
     try {
       // One snapshot call replaces four round trips on initial load.
-      const [configRes, snapRes, chatRes, wpRes, momRes, hlRes, wagonRes, pitchRes] = await Promise.all([
+      const [configRes, snapRes, chatRes, intelRes, hlRes, wagonRes, pitchRes] = await Promise.all([
         api('/api/config'),
         api(`/api/matches/${MATCH_ID}/snapshot`),
         api(`/api/matches/${MATCH_ID}/chat`),
-        api(`/api/matches/${MATCH_ID}/win-probability`),
-        api(`/api/matches/${MATCH_ID}/momentum`),
+        api(`/api/matches/${MATCH_ID}/intelligence`),
         api(`/api/matches/${MATCH_ID}/highlights`),
         api(`/api/matches/${MATCH_ID}/wagon-wheel`),
         api(`/api/matches/${MATCH_ID}/pitch-map`),
       ]);
+      const intel = intelRes.intelligence;
       const snap = snapRes.snapshot;
       state.llm = configRes.llm;
       $('footer-llm').textContent = `AI: ${state.llm}`;
@@ -498,12 +570,14 @@
         state.lastSeq = Math.max(state.lastSeq, snap.match.lastSeq);
         localStorage.setItem(LS.seq, String(state.lastSeq));
       }
-      state.winProbability = wpRes.winProbability;
-      state.momentum = momRes.momentum;
-      state.highlights = hlRes.highlights || [];
+      state.intelligence = intel;
+      state.winProbability = intel.winProbability;
+      state.momentum = intel.momentum;
+      state.highlights = hlRes.highlights || intel.highlights || [];
       renderWinProbability();
       renderMomentum();
       renderHighlights();
+      renderIntelligencePanels();
       renderWagonWheel(wagonRes.shots || []);
       renderPitchMap(pitchRes.deliveries || []);
       renderScore();
@@ -725,6 +799,7 @@
       toast('Listening…', 'info');
     });
 
+    $('whatif-run').addEventListener('click', runWhatIf);
     $('refresh-board').addEventListener('click', () => loadLeaderboard().catch(() => {}));
     $('refresh-board-2').addEventListener('click', () => loadLeaderboard().catch(() => {}));
 
@@ -749,6 +824,7 @@
   renderLeaderboard();
   bindEvents();
   if (!navigator.onLine) setConnection('offline', 'OFFLINE');
+  setInterval(checkStale, 3000);
   loadAll();
   connect();
 })();
