@@ -7,6 +7,8 @@ import {
   computePlayerImpact, computeMatchups, simulateWhatIf, type FeatureVector,
 } from './intelligence.js';
 import type { StructuredMatchState } from './commentary.js';
+import { getHistoricalMatchups } from './historical.js';
+import { generateMatchAlerts } from './notifications.js';
 
 export type IntelligenceSnapshot = {
   asOfSeq: number;
@@ -34,7 +36,9 @@ let cache: IntelligenceSnapshot | null = null;
 export async function refreshIntelligence(matchId: string): Promise<IntelligenceSnapshot | null> {
   const match = await getMatch(matchId);
   if (!match) return null;
-  const [balls, facts] = await Promise.all([getAllBalls(matchId), buildFacts(matchId)]);
+  const [balls, facts, historical] = await Promise.all([
+    getAllBalls(matchId), buildFacts(matchId), getHistoricalMatchups(),
+  ]);
   if (!facts) return null;
   const cycle = Number(match.cycle);
   const innings = Number(match.current_innings);
@@ -47,7 +51,7 @@ export async function refreshIntelligence(matchId: string): Promise<Intelligence
   const highlights = computeHighlights(balls.filter((b) => b.cycle === cycle), facts.match.teamA);
   const criticalMoments = detectCriticalMoments(balls, cycle, match.team_a, match.team_b, maxBalls);
   const playerImpact = computePlayerImpact(balls, cycle, maxBalls);
-  const matchups = computeMatchups(balls, cycle);
+  const matchups = computeMatchups(balls, cycle, historical);
 
   const headline = features.requiredRuns !== null && features.ballsRemaining <= 12 && features.requiredRuns <= 30
     ? `${facts.match.teamA === winProbability.batting ? facts.match.teamA : facts.match.teamB} needs ${features.requiredRuns} from ${features.ballsRemaining} balls with ${features.wicketsRemaining} wickets remaining.`
@@ -86,6 +90,8 @@ export async function refreshIntelligence(matchId: string): Promise<Intelligence
       ...b, economy: features.legalBalls > 0 ? Number((b.runsConceded / (features.legalBalls / 6)).toFixed(2)) : 0,
     })),
     scenario: { twoWicketsLost: { teamA: scenario.projected.teamA, teamB: scenario.projected.teamB, forBatting: scenario.projected.forBatting } },
+    pressureIndex: features.pressureIndex,
+    phaseSplits: Object.fromEntries(playerImpact.map((p) => [p.name, p.phaseSplits])),
     features,
   };
 
@@ -96,7 +102,12 @@ export async function refreshIntelligence(matchId: string): Promise<Intelligence
     features, winProbability, momentum, highlights, criticalMoments,
     playerImpact, matchups, commentaryContext, derived,
   };
+  const previous = cache;
   cache = snapshot;
+  // Real-time alerts generated once per ball from the same intelligence pass.
+  void generateMatchAlerts(matchId, balls.at(-1), previous, snapshot).catch((err) =>
+    console.warn('[notifications]', (err as Error).message)
+  );
 
   // Broadcast the unified snapshot plus legacy lightweight events.
   bus.publish(matchId, 'intelligence', {

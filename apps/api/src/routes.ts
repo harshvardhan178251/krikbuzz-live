@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -8,7 +10,7 @@ import {
   createUser, getUserByEmail, publicUser, listMatches, getMatch, matchSummary,
   getBallsSince, getPredictionState, insertPredictionAtomic,
   getLeaderboard, getOverPredictions, getOverRunTotal, insertChat, listChat,
-  buildFacts, getInningsSummary, getSnapshot, getOutboxPendingCount, upsertAdmin, getAllBalls,
+  buildFacts, getInningsSummary, getSnapshot, getOutboxPendingCount, upsertAdmin, getAllBalls, getSql,
 } from './db.js';
 import { hashPassword, verifyPassword, signToken, signWsTicket, authenticate, requireAdmin, requestUser } from './auth.js';
 import { rateLimiter } from './ratelimit.js';
@@ -20,7 +22,10 @@ import { getIntelligence } from './intelligenceService.js';
 import { getCommentaryVariants } from './db.js';
 import { COMMENTARY_LANGS, COMMENTARY_STYLES } from './commentary.js';
 import { dataMode } from './dataProvider.js';
+import { getProviderState, getProvider } from './providerService.js';
 import { getTrainedModel } from './intelligence.js';
+import { fullScorecard, comparePlayers } from './scorecardFull.js';
+import { getPreferences, setPreferences, listNotifications, followEntity, unfollowEntity, getFollows } from './notifications.js';
 import { runAnalystTool } from './analystTools.js';
 import { inc, renderMetrics } from './metrics.js';
 import { queueStats } from './jobs.js';
@@ -143,6 +148,7 @@ export function registerRoutes(app: FastifyInstance) {
     llm: getLlm().name,
     llmMode: llmMode(),
     dataMode: dataMode(),
+    provider: getProvider()?.name ?? null,
     commentaryStyles: COMMENTARY_STYLES,
     commentaryLanguages: COMMENTARY_LANGS,
     activeCommentaryStyle: config.commentaryStyle,
@@ -311,6 +317,94 @@ export function registerRoutes(app: FastifyInstance) {
     await requireMatch(id);
     const a = await getAnalytics(id);
     return { asOfSeq: a?.asOfSeq ?? 0, highlights: a?.highlights ?? [] };
+  });
+
+  /* ------------------ notifications, preferences and follows ---------------- */
+  app.get('/api/notifications', { preHandler: authenticate }, async (req) => {
+    const user = requestUser(req)!;
+    return { notifications: await listNotifications(user.id), preferences: await getPreferences(user.id) };
+  });
+  app.get('/api/notifications/preferences', { preHandler: authenticate }, async (req) => {
+    return { preferences: await getPreferences(requestUser(req)!.id) };
+  });
+  app.put('/api/notifications/preferences', { preHandler: authenticate }, async (req, reply) => {
+    const allowed = ['wicket', 'milestone', 'overEnd', 'lastOver', 'wpSwing', 'matchResult'] as const;
+    const body = z.object(Object.fromEntries(allowed.map((k) => [k, z.boolean().optional()]))).safeParse(req.body ?? {});
+    if (!body.success) return reply.code(400).send({ error: 'Invalid preferences' });
+    return { preferences: await setPreferences(requestUser(req)!.id, body.data) };
+  });
+  app.get('/api/follows', { preHandler: authenticate }, async (req) => {
+    return { follows: await getFollows(requestUser(req)!.id) };
+  });
+  app.post('/api/follows', { preHandler: authenticate }, async (req, reply) => {
+    const body = z.object({
+      entityType: z.enum(['team', 'player', 'match']),
+      entityName: z.string().trim().min(1).max(80),
+    }).safeParse(req.body);
+    if (!body.success) return reply.code(400).send({ error: 'Invalid follow request' });
+    return { follows: await followEntity(requestUser(req)!.id, body.data.entityType, body.data.entityName) };
+  });
+  app.delete('/api/follows', { preHandler: authenticate }, async (req) => {
+    const body = z.object({
+      entityType: z.enum(['team', 'player', 'match']),
+      entityName: z.string().trim().min(1).max(80),
+    }).safeParse(req.body);
+    if (!body.success) return { follows: await getFollows(requestUser(req)!.id) };
+    return { follows: await unfollowEntity(requestUser(req)!.id, body.data.entityType, body.data.entityName) };
+  });
+
+  /* ---------------- advanced scorecard & player comparison ------------------ */
+  app.get('/api/matches/:id/scorecard/full', async (req) => {
+    const { id } = req.params as { id: string };
+    const match = await requireMatch(id);
+    return { scorecard: fullScorecard(await getAllBalls(id), Number(match.cycle), config.inningsBalls, match.team_a, match.team_b) };
+  });
+
+  app.post('/api/matches/:id/compare', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    await requireMatch(id);
+    const body = z.object({ playerA: z.string().min(1), playerB: z.string().min(1) }).safeParse(req.body);
+    if (!body.success) return reply.code(400).send({ error: 'Provide playerA and playerB' });
+    const intel = await ensureIntelligence(id);
+    const result = comparePlayers(intel?.playerImpact ?? [], intel?.matchups ?? [], body.data.playerA, body.data.playerB);
+    if (!result) return reply.code(404).send({ error: 'One or both players not found in match data' });
+    return result;
+  });
+
+  /* --------------------------- ML status endpoint --------------------------- */
+  app.get('/api/ml/status', async () => {
+    const model = getTrainedModel();
+    let evaluation: any = null;
+    try {
+      const evalPath = path.resolve(process.cwd(), 'ml', 'evaluation.json');
+      if (fs.existsSync(evalPath)) evaluation = JSON.parse(fs.readFileSync(evalPath, 'utf8'));
+    } catch { /* optional */ }
+    return {
+      activeModel: model?.name ?? 'resource-logistic-v2',
+      trainedModelLoaded: !!model,
+      baselineOnly: !model,
+      evaluation,
+      note: model ? 'Blended 60/40 with resource-logistic-v2' : 'Transparent heuristic; train on licensed historical CSV via apps/api/ml/',
+    };
+  });
+
+  /* --------------------- provider source & corrections ---------------------- */
+  app.get('/api/matches/:id/source', async (req) => {
+    const { id } = req.params as { id: string };
+    await requireMatch(id);
+    return { dataMode: dataMode(), source: await getProviderState(id) };
+  });
+
+  app.get('/api/matches/:id/corrections', async (req) => {
+    const { id } = req.params as { id: string };
+    await requireMatch(id);
+    const rows = await getSql().many('SELECT * FROM corrections WHERE match_id=? ORDER BY created_at DESC LIMIT 50', id);
+    return { corrections: rows.map((r: any) => ({
+      seq: Number(r.seq), externalDeliveryId: r.external_delivery_id,
+      beforeRuns: Number(r.before_runs), afterRuns: Number(r.after_runs),
+      beforeWickets: Number(r.before_wickets), afterWickets: Number(r.after_wickets),
+      reason: r.reason, createdAt: Number(r.created_at),
+    })) };
   });
 
   /* ------------------- unified cricket intelligence endpoints --------------- */

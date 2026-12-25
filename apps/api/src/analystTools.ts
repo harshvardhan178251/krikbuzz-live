@@ -33,6 +33,27 @@ export function runAnalystTool(question: string, facts: Facts, intel: Intelligen
     }
     return out('no_data', "I don't have that data for this match.");
   }
+  if (/historical|past matches|head.to.head record/.test(q)) {
+    const h = intel?.matchups?.find((m) => m.source === 'historical' && m.historical);
+    return h?.historical
+      ? out('historical_stats', `Historical record for ${h.batter} vs ${h.bowler}: ${h.historical.runs} runs in ${h.historical.balls} balls, ${h.historical.dismissals} dismissals, strike rate ${h.historical.strikeRate} (${h.historical.source}).`)
+      : out('no_data', "I don't have that data for this match.");
+  }
+  if (/compare (player|\w+) and|player comparison|versus .*player/.test(q) && intel?.playerImpact?.length) {
+    const names = (intel.playerImpact ?? []).map((p) => p.name);
+    const found = names.filter((n) => q.includes(n.toLowerCase()));
+    if (found.length >= 2) {
+      const [a, b] = found.map((n) => intel.playerImpact.find((p) => p.name === n)!);
+      return out('player_comparison', `${a.name}: impact ${a.impact}, ${a.runs} runs, SR ${a.strikeRate}, ${a.aboveExpected >= 0 ? '+' : ''}${a.aboveExpected} vs expected. ${b.name}: impact ${b.impact}, ${b.runs} runs, SR ${b.strikeRate}, ${b.aboveExpected >= 0 ? '+' : ''}${b.aboveExpected} vs expected.`);
+    }
+  }
+  if (/match situation|explain the state|what.*happening|how is the match/.test(q) && d?.features) {
+    const f = d.features;
+    return out('match_situation',
+      `${facts.match.teamA} ${facts.score.runs}/${facts.score.wickets} in ${facts.score.overs} overs (RRR ${d.requiredRunRate ?? 'n/a'}). ` +
+      `Pressure index ${f.pressureIndex}, ${f.wicketsRemaining} wickets and ${f.ballsRemaining} balls left; ` +
+      `win probability ${d.winProbability.teamA}/${d.winProbability.teamB}, momentum ${d.momentum.label}.`);
+  }
   if (/compare.*team|team.*comparison|both teams/.test(q)) {
     const bat = facts.topScorers.slice(0, 3).map((p) => `${p.batter} ${p.runs}`).join(', ');
     const bowl = facts.bowlers.slice(0, 3).map((b) => `${b.bowler} ${b.wickets} wickets`).join(', ');

@@ -26,6 +26,9 @@
     highlights: [],
     intelligence: null,
     lastBallAt: Date.now(),
+    notifications: [],
+    alertPrefs: null,
+    follows: [],
     ws: null,
     reconnectDelay: 500,
     caughtUp: false,
@@ -181,6 +184,24 @@
         break;
       case 'wicket':
         break; // handled on the ball message itself
+      case 'correction': {
+        // Provider revised a delivery at seq: replace from that point with authoritative SQL data.
+        const from = Math.max(0, (msg.fromSeq ?? msg.seq) - 1);
+        api(`/api/matches/${MATCH_ID}/balls?since=${from}`).then((res) => {
+          const bySeq = new Map(res.balls.map((b) => [b.seq, b]));
+          state.balls = state.balls.filter((b) => b.seq < msg.seq).concat(res.balls.filter((b) => b.seq >= msg.seq));
+          state.lastSeq = Math.max(state.lastSeq, ...bySeq.keys());
+          localStorage.setItem(LS.seq, String(state.lastSeq));
+          renderScore(); renderFeed();
+          toast(`Score corrected by provider at ball #${msg.seq}`, 'info');
+        }).catch(() => {});
+        break;
+      }
+      case 'notification':
+        state.notifications = [msg, ...(state.notifications || [])].slice(0, 20);
+        renderNotifications();
+        toast(`${msg.title} · ${msg.body}`, msg.type === 'wicket' ? 'wicket' : 'info');
+        break;
       case 'intelligence':
         state.intelligence = msg;
         state.winProbability = msg.winProbability;
@@ -449,7 +470,8 @@
     const intel = state.intelligence;
     if (!intel) return;
     renderList('critical-moments', (intel.criticalMoments || []).map((m) => ({
-      tag: m.type.replace('_', ' '), text: m.text,
+      tag: `${m.before}→${m.after}%`,
+      text: m.explanation || m.text,
     })));
     renderList('player-impact', (intel.playerImpact || []).slice(0, 6).map((p) => ({
       tag: `${p.impact} pts`,
@@ -459,6 +481,100 @@
       tag: m.sampleSize,
       text: `${m.batter} vs ${m.bowler}: ${m.runs} runs / ${m.balls} balls, SR ${m.strikeRate}, ${m.dismissals} dismissals`,
     })));
+  }
+
+  function tableHTML(headers, rows) {
+    const t = el('table', 'scorecard-table');
+    const thead = el('thead');
+    const hrow = el('tr');
+    headers.forEach((h) => hrow.appendChild(el('th', '', h)));
+    thead.appendChild(hrow); t.appendChild(thead);
+    const tbody = el('tbody');
+    rows.forEach((cells) => {
+      const tr = el('tr');
+      cells.forEach((c, i) => tr.appendChild(el('td', i === 0 ? '' : '', String(c))));
+      tbody.appendChild(tr);
+    });
+    t.appendChild(tbody);
+    return t;
+  }
+
+  async function loadFullScorecard() {
+    const node = $('full-scorecard');
+    node.replaceChildren();
+    node.appendChild(el('p', 'muted', 'Loading full scorecard…'));
+    try {
+      const res = await api(`/api/matches/${MATCH_ID}/scorecard/full`);
+      node.replaceChildren();
+      for (const inn of res.scorecard.innings || []) {
+        const sec = el('div', 'card scorecard-section');
+        const h = el('h3', '', `Innings ${inn.innings} · ${inn.batting} ${inn.total.runs}/${inn.total.wickets} (${inn.total.overs}) · RR ${inn.total.runRate}`);
+        sec.appendChild(h);
+        const batWrap = el('div');
+        batWrap.appendChild(el('p', 'muted', 'Batting'));
+        batWrap.appendChild(tableHTML(['Batter', 'R', 'B', '4s', '6s', 'SR', 'Dismissal'],
+          inn.battingCard.map((b) => [b.batter, b.runs, b.balls, b.fours, b.sixes, b.strikeRate, b.dismissal])));
+        sec.appendChild(batWrap);
+        const bowlWrap = el('div');
+        bowlWrap.appendChild(el('p', 'muted', 'Bowling'));
+        bowlWrap.appendChild(tableHTML(['Bowler', 'O', 'R', 'W', 'Econ', 'Dots', 'Maidens'],
+          inn.bowlingCard.map((b) => [b.bowler, b.overs, b.runs, b.wickets, b.economy, b.dots, b.maidens])));
+        sec.appendChild(bowlWrap);
+        const ex = inn.extrasBreakdown;
+        sec.appendChild(el('p', 'fine-print', `Extras ${ex.total} (wd ${ex.wides}, nb ${ex.noballs}, b ${ex.byes}, lb ${ex.legbyes}, pen ${ex.penalty}, ovt ${ex.overthrow}) · Fall of wickets: ${inn.fallOfWickets.map((f) => `${f.score}-${f.wicket} (${f.over})`).join(', ') || 'none'}`));
+        node.appendChild(sec);
+      }
+    } catch (err) {
+      node.replaceChildren(el('p', 'muted', err.message));
+    }
+  }
+
+  async function runCompare() {
+    const box = $('cmp-result');
+    try {
+      const res = await api(`/api/matches/${MATCH_ID}/compare`, {
+        method: 'POST', body: JSON.stringify({ playerA: $('cmp-a').value.trim(), playerB: $('cmp-b').value.trim() }),
+      });
+      const [a, b] = res.players;
+      box.textContent = `${a.name} (impact ${a.impact}, ${a.runs} runs, SR ${a.strikeRate}, ${a.aboveExpected >= 0 ? '+' : ''}${a.aboveExpected} vs expected) vs ${b.name} (impact ${b.impact}, ${b.runs} runs, SR ${b.strikeRate}, ${b.aboveExpected >= 0 ? '+' : ''}${b.aboveExpected} vs expected).`;
+    } catch (err) { box.textContent = err.message; }
+  }
+
+  function renderNotifications() {
+    const list = $('notifications');
+    list.replaceChildren();
+    for (const n of (state.notifications || []).slice(0, 8)) {
+      const li = el('li');
+      li.appendChild(el('span', 'hl-type', n.type));
+      li.appendChild(el('span', '', `${n.title} — ${n.body}`));
+      list.appendChild(li);
+    }
+    const prefs = state.alertPrefs;
+    if (prefs) {
+      const box = $('alert-prefs');
+      box.replaceChildren();
+      for (const key of ['wicket', 'milestone', 'overEnd', 'lastOver', 'wpSwing', 'matchResult']) {
+        const label = el('label');
+        const cb = el('input');
+        cb.type = 'checkbox'; cb.checked = !!prefs[key];
+        cb.addEventListener('change', () => api('/api/notifications/preferences', {
+          method: 'PUT', body: JSON.stringify({ [key]: cb.checked }),
+        }).then((r) => { state.alertPrefs = r.preferences; }).catch(() => {}));
+        label.appendChild(cb); label.appendChild(el('span', '', key));
+        box.appendChild(label);
+      }
+    }
+  }
+
+  async function loadNotificationState() {
+    if (!state.user) { state.alertPrefs = null; state.notifications = []; renderNotifications(); return; }
+    try {
+      const [n, f] = await Promise.all([api('/api/notifications'), api('/api/follows')]);
+      state.notifications = n.notifications;
+      state.alertPrefs = n.preferences;
+      state.follows = f.follows;
+      renderNotifications();
+    } catch { /* ignore */ }
   }
 
   async function runWhatIf() {
@@ -556,7 +672,9 @@
       const intel = intelRes.intelligence;
       const snap = snapRes.snapshot;
       state.llm = configRes.llm;
-      $('footer-llm').textContent = `AI: ${state.llm}`;
+      $('footer-llm').textContent = `AI: ${state.llm} · ${configRes.dataMode}`;
+      $('coord-label').textContent = configRes.dataMode === 'demo'
+        ? 'Simulated demo coordinates' : 'Licensed provider coordinates';
       state.match = snap.match;
       state.leaderboard = snap.leaderboard || [];
       state.predictionState = snap.prediction;
@@ -718,7 +836,7 @@
       closeAuth();
       $('auth-form').reset();
       toast(`Welcome, ${state.user.name}!`, 'info');
-      await Promise.all([loadPredictionState(), loadLeaderboard()]);
+      await Promise.all([loadPredictionState(), loadLeaderboard(), loadNotificationState()]);
       connect(); // re-open socket with token for chat identity
     } catch (err) {
       errorNode.textContent = err.message;
@@ -740,7 +858,11 @@
   /* -------------------------------- listeners ------------------------------- */
   function bindEvents() {
     document.querySelectorAll('.tab').forEach((btn) => {
-      btn.addEventListener('click', () => setTab(btn.dataset.tab));
+      btn.addEventListener('click', () => {
+        setTab(btn.dataset.tab);
+        if (btn.dataset.tab === 'scorecard') void loadFullScorecard();
+        if (btn.dataset.tab === 'insights') void loadNotificationState();
+      });
     });
 
     document.querySelectorAll('[data-close-modal]').forEach((node) => {
@@ -800,6 +922,19 @@
     });
 
     $('whatif-run').addEventListener('click', runWhatIf);
+    $('cmp-run').addEventListener('click', runCompare);
+    document.querySelectorAll('#follow-buttons button').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!state.user) { openAuth(); return; }
+        const name = btn.dataset.follow;
+        const exists = state.follows.some((f) => f.name === name);
+        const res = await api('/api/follows', {
+          method: exists ? 'DELETE' : 'POST', body: JSON.stringify({ entityType: 'team', entityName: name }),
+        });
+        state.follows = res.follows;
+        btn.textContent = `${exists ? 'Follow' : 'Unfollow'} ${name}`;
+      });
+    });
     $('refresh-board').addEventListener('click', () => loadLeaderboard().catch(() => {}));
     $('refresh-board-2').addEventListener('click', () => loadLeaderboard().catch(() => {}));
 
@@ -826,5 +961,6 @@
   if (!navigator.onLine) setConnection('offline', 'OFFLINE');
   setInterval(checkStale, 3000);
   loadAll();
+  loadNotificationState();
   connect();
 })();

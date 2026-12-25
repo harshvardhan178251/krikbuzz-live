@@ -77,7 +77,7 @@ export const config = {
   commentaryStyle: (process.env.COMMENTARY_STYLE || 'professional').toLowerCase(),
   dataMode: (process.env.DATA_MODE || 'demo').toLowerCase(),
   dataProviderUrl: process.env.DATA_PROVIDER_URL || '',
-  dataProviderKey: process.env.DATA_PROVIDER_KEY || '',
+  dataProviderKey: process.env.DATA_PROVIDER_KEY || process.env.SPORTMONKS_API_KEY || '',
   adminBootstrapToken: process.env.ADMIN_BOOTSTRAP_TOKEN || '',
   logLevel: process.env.LOG_LEVEL || 'info',
   llm: {

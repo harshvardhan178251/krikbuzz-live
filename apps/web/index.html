@@ -57,6 +57,7 @@
       <button class="tab" data-tab="predict" type="button" aria-selected="false"><span aria-hidden="true">🎯</span> Predict</button>
       <button class="tab" data-tab="chat" type="button" aria-selected="false"><span aria-hidden="true">💬</span> Fan chat</button>
       <button class="tab" data-tab="ask" type="button" aria-selected="false"><span aria-hidden="true">✨</span> Ask</button>
+      <button class="tab" data-tab="scorecard" type="button" aria-selected="false"><span aria-hidden="true">📋</span> Scorecard</button>
       <button class="tab" data-tab="insights" type="button" aria-selected="false"><span aria-hidden="true">📈</span> Insights</button>
       <button class="tab" data-tab="board" type="button" aria-selected="false"><span aria-hidden="true">🏆</span> Board</button>
     </nav>
@@ -150,6 +151,15 @@
         <p class="fine-print">Answers come from stored match data. If the data cannot answer, the app says so — it never guesses.</p>
       </section>
 
+      <!-- ------------------------------ scorecard ---------------------------- -->
+      <section class="panel" id="panel-scorecard" aria-labelledby="scorecard-heading" hidden>
+        <div class="panel-head">
+          <h2 id="scorecard-heading">Full scorecard</h2>
+          <span class="hint">Batting · bowling · partnerships · over by over</span>
+        </div>
+        <div id="full-scorecard"></div>
+      </section>
+
       <!-- -------------------------------- insights --------------------------- -->
       <section class="panel" id="panel-insights" aria-labelledby="insights-heading" hidden>
         <div class="panel-head">
@@ -175,7 +185,7 @@
         </div>
         <div class="visual-grid">
           <div class="card">
-            <div class="card-head"><h3>Wagon wheel</h3><span class="hint">Batting shots</span></div>
+            <div class="card-head"><h3>Wagon wheel</h3><span class="hint" id="coord-label">Simulated demo coordinates</span></div>
             <svg id="wagon-wheel" class="field-svg" viewBox="-110 -110 220 220" role="img" aria-label="Wagon wheel of batting shots"></svg>
           </div>
           <div class="card">
@@ -206,6 +216,24 @@
         <div class="card">
           <div class="card-head"><h3>Batter vs bowler matchups</h3><span class="hint">Sample size shown</span></div>
           <ul id="matchups" class="highlights"></ul>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Player comparison centre</h3></div>
+          <div class="whatif-controls">
+            <label>Player A <input id="cmp-a" placeholder="Rohit Sharma" /></label>
+            <label>Player B <input id="cmp-b" placeholder="Virat Kohli" /></label>
+            <button id="cmp-run" class="btn btn--primary btn--sm" type="button">Compare</button>
+          </div>
+          <p id="cmp-result" class="fine-print" aria-live="polite">Compare strike rate, impact, expected contribution and recent form.</p>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>My alerts & follows</h3><span class="hint">Sign in to personalise</span></div>
+          <div id="alert-prefs" class="alert-prefs"></div>
+          <div class="suggestions" id="follow-buttons">
+            <button type="button" data-follow="India">Follow India</button>
+            <button type="button" data-follow="Australia">Follow Australia</button>
+          </div>
+          <ul id="notifications" class="highlights"></ul>
         </div>
         <div class="card">
           <div class="card-head"><h3>Automatic highlights</h3></div>

@@ -128,6 +128,83 @@ CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox(published_at, create
 
 -- Cached commentary variants: generated once per ball per language/style and
 -- broadcast to all fans instead of one LLM call per viewer.
+-- Licensed provider mapping, duplicate/correction tracking and feed health.
+CREATE TABLE IF NOT EXISTS external_id_map (
+  entity_type TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  internal_id TEXT NOT NULL,
+  match_id TEXT,
+  PRIMARY KEY(entity_type, external_id)
+);
+CREATE TABLE IF NOT EXISTS provider_deliveries (
+  match_id TEXT NOT NULL,
+  external_delivery_id TEXT NOT NULL,
+  seq BIGINT NOT NULL,
+  source_timestamp BIGINT NOT NULL,
+  revision BIGINT NOT NULL DEFAULT 0,
+  payload_hash TEXT NOT NULL,
+  applied_at BIGINT NOT NULL,
+  PRIMARY KEY(match_id, external_delivery_id)
+);
+CREATE TABLE IF NOT EXISTS provider_state (
+  match_id TEXT PRIMARY KEY,
+  provider_status TEXT NOT NULL DEFAULT 'ok',
+  last_source_timestamp BIGINT,
+  last_updated_at BIGINT,
+  last_error TEXT,
+  consecutive_failures BIGINT NOT NULL DEFAULT 0,
+  corrections_applied BIGINT NOT NULL DEFAULT 0,
+  duplicates_ignored BIGINT NOT NULL DEFAULT 0,
+  feed_lag_ms BIGINT NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS corrections (
+  id TEXT PRIMARY KEY,
+  match_id TEXT NOT NULL,
+  seq BIGINT NOT NULL,
+  external_delivery_id TEXT NOT NULL,
+  before_runs BIGINT NOT NULL,
+  after_runs BIGINT NOT NULL,
+  before_wickets BIGINT NOT NULL,
+  after_wickets BIGINT NOT NULL,
+  reason TEXT,
+  created_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notification_preferences (
+  user_id TEXT PRIMARY KEY,
+  wicket BIGINT NOT NULL DEFAULT 1,
+  milestone BIGINT NOT NULL DEFAULT 1,
+  over_end BIGINT NOT NULL DEFAULT 0,
+  last_over BIGINT NOT NULL DEFAULT 1,
+  wp_swing BIGINT NOT NULL DEFAULT 1,
+  match_result BIGINT NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS notifications (
+  id TEXT PRIMARY KEY,
+  match_id TEXT NOT NULL,
+  type TEXT NOT NULL,
+  seq BIGINT,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_follows (
+  user_id TEXT NOT NULL,
+  entity_type TEXT NOT NULL CHECK (entity_type IN ('team','player','match')),
+  entity_name TEXT NOT NULL,
+  PRIMARY KEY(user_id, entity_type, entity_name)
+);
+
+CREATE TABLE IF NOT EXISTS historical_matchups (
+  batter TEXT NOT NULL,
+  bowler TEXT NOT NULL,
+  balls BIGINT NOT NULL,
+  runs BIGINT NOT NULL,
+  dismissals BIGINT NOT NULL,
+  source TEXT NOT NULL,
+  updated_at BIGINT NOT NULL,
+  PRIMARY KEY(batter, bowler)
+);
+
 CREATE TABLE IF NOT EXISTS commentary_cache (
   match_id TEXT NOT NULL,
   seq BIGINT NOT NULL,
@@ -174,8 +251,9 @@ async function migrate(): Promise<void> {
   await add('balls', 'pitch_y', 'BIGINT');
 }
 
-/** Diagnostic/test helper for raw DML against the active driver. */
+/** Diagnostic/test/provider helper for raw DML against the active driver. */
 export function rawExec(statement: string): Promise<void> { return q.exec(statement); }
+export function getSql(): QueryClient { return q; }
 
 export async function initDb(): Promise<void> {
   q = await initSql();

@@ -154,6 +154,17 @@ This is a deliberate CQRS-ish split: the write model is the ball/outbox tables; 
 | Two data modes | `dataMode()` in `dataProvider.ts` (`demo` / `external`); in external mode a failed provider tick is skipped, never fabricated | Real providers (Sportmonks/CricAPI/Roanuz) require licences; ball-tracking coordinates may not be included — see `docs/DATA_PROVIDERS.md` |
 | Security / ops | 60 s WebSocket tickets (`POST /api/ws-ticket`), IP signup limit (10 / 10 min), stale-data banner, `npm run chaos` provider-outage test | 1 MB socket buffer cap is a guard, not a substitute for outbound bandwidth measurement |
 
+## 7f. Provider realism, intelligence depth and validation
+
+| Area | Implementation | Honest status |
+|---|---|---|
+| Sportmonks v3 adapter | `providers/sportmonks.ts` + `providerService.ts`: match/delivery ID mapping, payload-fingerprint duplicate detection, in-place score correction with running-total recomputation and audit, delayed-feed lag, outage status/backoff, source timestamps | Fully implemented and tested against a mock Sportmonks HTTP server; real feed needs `SPORTMONKS_API_KEY` |
+| Intelligence depth | Phase splits, expected-vs-actual contribution, pressure index, explainable before/after turning points, historical matchups via CSV import, full scorecard, player comparison | All working from stored data; historical stats empty until licensed CSV imported |
+| ML training/eval | `apps/api/ml/train_win_probability.py`, `evaluate_baseline.py`: chronological split, Brier/log loss/calibration, baseline comparison; `/api/ml/status` | No historical dataset bundled; `resource-logistic-v2` active until real `model.json` supplied |
+| Analyst evaluation | 13-question dataset in `advanced.test.mjs` measuring grounded tool accuracy (11/11) and unsupported refusal (2/2) | Deterministic tool layer evaluated; live LLM uses tools as ground truth |
+| Alerts & personalisation | `notifications.ts`: preferences, follow entities, event-driven alerts | Persisted and tested |
+| Production testing | `production.test.mjs`: 200-client reconnect storm, outbox/seq recovery; gated Postgres and two-instance Redis tests;`scripts/latency-proxy.mjs` for WAN-like load | Gated tests require external infra; 1,000-client loopback and 500-client latency-proxy results measured |
+
 ## 8. Next order of magnitude
 
 At ~1M concurrent fans: shard the pub/sub bus by `matchId` across regional clusters, replace SQLite with Postgres + read replicas, move replay to a Redis stream per match with a bounded retention window, push commentary through a durable external queue (Kafka/SQS), and terminate WebSocket connections at the edge so ball frames travel the shortest path to fans.

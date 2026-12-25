@@ -10,7 +10,8 @@ import { bucketForRuns } from './scorecard.js';
 import { refreshAnalytics, getCachedAnalytics } from './analyticsService.js';
 import { getIntelligence } from './intelligenceService.js';
 import { inc } from './metrics.js';
-import { dataMode, fetchExternalDelivery } from './dataProvider.js';
+import { dataMode } from './dataProvider.js';
+import { pollExternalProvider } from './providerService.js';
 import { classifyDelivery, generateCoordinates, inningsTeams, matchResult, type DeliverySpec, type ExtraType, type WicketType } from './cricket.js';
 import type { BallMessage } from './contracts.js';
 
@@ -233,9 +234,7 @@ export async function simulatorTick(matchId = DEMO_MATCH_ID): Promise<void> {
   }
   if (match.status === 'live') {
     if (dataMode() === 'external') {
-      const delivery = await fetchExternalDelivery(matchId);
-      if (!delivery) return; // never invent a ball in real-match mode
-      await recordBall(matchId, delivery);
+      await pollExternalProvider(matchId); // never invent a ball in real-match mode
     } else {
       await recordBall(matchId);
     }

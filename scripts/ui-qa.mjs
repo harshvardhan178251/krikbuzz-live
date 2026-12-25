@@ -31,12 +31,17 @@ export default async function run(page) {
     [...document.querySelectorAll('.chat-text')].some((n) => n.textContent === 'What a brilliant shot!'), null, { timeout: 5000 });
   out.chatPosted = true;
 
+  await page.locator('[data-tab="scorecard"]').click();
+  await page.waitForFunction(() => document.querySelectorAll('#full-scorecard table').length > 0);
+  out.scorecardTables = await page.locator('#full-scorecard table').count();
+
   await page.locator('[data-tab="insights"]').click();
   await page.waitForFunction(() => document.querySelector('#wp-pct-a').textContent.includes('%'));
   out.winProbability = `${await page.locator('#wp-pct-a').textContent()} / ${await page.locator('#wp-pct-b').textContent()}`;
   out.momentumLabel = await page.locator('#momentum-label').textContent();
   out.wagonShots = await page.locator('#wagon-wheel circle').count();
   out.pitchDots = await page.locator('#pitch-map circle').count();
+  out.alertPrefs = await page.locator('#alert-prefs input[type=checkbox]').count();
 
   await page.locator('[data-tab="board"]').click();
   out.boardRows = await page.locator('#board-body tr').count();

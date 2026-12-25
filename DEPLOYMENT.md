@@ -80,7 +80,8 @@ Set `CORS_ORIGIN=https://live.example.com` when the UI is served from a differen
 | `COMMENTARY_STYLE` | `professional` | `professional`, `analytical` or `energetic` |
 | `COMMENTARY_LANGS` | `en` | comma-separated `en,hi,te`; one cached generation per ball per language |
 | `DATA_MODE` | `demo` | `demo` simulator or `external` licensed provider (`docs/DATA_PROVIDERS.md`) |
-| `DATA_PROVIDER_URL` / `DATA_PROVIDER_KEY` | empty | real-match delivery feed (external mode) |
+| `DATA_PROVIDER_URL` / `DATA_PROVIDER_KEY` | empty | real-match delivery feed (external mode); `SPORTMONKS_API_KEY` is also accepted |
+| `DATABASE_URL_TEST` / `REDIS_URL_TEST` | empty | enable gated PostgreSQL and two-instance Redis integration tests |
 | `SIMULATOR_ENABLED` / `SIM_INTERVAL_MS` | `true` / `2800` | demo ball cadence |
 | `INNINGS_BALLS` | `36` | legal balls per innings (over limit) |
 | `INNINGS_BREAK_MS` / `MATCH_END_HOLD_MS` | `5000` / `10000` | duration of innings break and result display before next demo cycle |
@@ -111,8 +112,10 @@ For production PostgreSQL, use `pg_dump -Fc` (or managed automated snapshots). R
 - Liveness: `GET /api/health`
 - Prometheus metrics: `GET /metrics` (scrape with Prometheus/Grafana)
 - Runtime state: `GET /api/stats` (uptime, DB driver, Redis status, simulator lease/health/watchdog, socket and slow-client counts, AI queue depth, outbox backlog, heap/RSS memory)
-- Contract, cricket, analytics and intelligence suite: `npm test` (50 tests)
+- Contract, cricket, analytics, provider, advanced and production suite: `npm test` (62 passing + 2 gated)
+- Gated infrastructure tests: `DATABASE_URL_TEST=... REDIS_URL_TEST=... npm test`
 - Chaos/AI-outage check: `npm run chaos`
+- Realistic-latency testing: `node scripts/latency-proxy.mjs` then `BASE_URL=http://127.0.0.1:4000 npm run loadtest`
 - Progressive fan-out SLA: `npm run loadtest` (`STAGES=50,100,200`, reports p50/p95/p99 latency, throughput and memory)
 - Container healthcheck uses `/api/health` and `restart: unless-stopped` provides automatic restart; on boot the simulator logs the restored `seq` from persistent storage.
 

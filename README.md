@@ -2,7 +2,7 @@
 
 A real-time cricket match centre built to stay open through an entire match: live scoreboard, ball-by-ball feed with context-aware AI commentary, a unified Cricket Intelligence Engine (win probability, momentum, critical moments, player impact, matchups, what-if), wagon wheel and pitch map, over predictions and leaderboard, fan chat with hybrid AI moderation, automatic highlights, and a tool-based "Ask the match" Match Analyst grounded strictly in stored data. A built-in simulator runs a complete demo match (`demo`) on a loop — innings break, target chase, result, then a new cycle forever.
 
-**Current state:** live OpenRouter AI enabled (`llmMode: "live"`), **50 automated tests passing**, **1,000-client fan-out at p99 67 ms** on local loopback, chaos/provider-outage checks passing, production Docker/PostgreSQL/Redis deployment ready.
+**Current state:** live OpenRouter AI enabled (`llmMode: "live"`), **62 automated tests passing (+2 gated Postgres/Redis integration tests)**, **1,000-client fan-out at p99 67 ms** on loopback and **500 clients at p99 132 ms through a 40±20 ms one-way latency proxy**, chaos/provider-outage checks passing, production Docker/PostgreSQL/Redis deployment ready.
 
 One Fastify process serves the REST API, the WebSocket hub, and a mobile-first installable PWA on a single port. **Local development needs zero infrastructure** (Node 24 built-in SQLite WAL); **production uses PostgreSQL for concurrent writes plus Redis** for cross-instance pub/sub, durable ball streams, shared rate limits, and leader leases.
 
@@ -19,11 +19,13 @@ npm start
 Open **http://localhost:3000**. The demo starts bowling within a few seconds (one ball every ~2.8 s, looping forever).
 
 ```bash
-npm test          # 50 unit, contract, cricket, analytics and intelligence tests
+npm test          # 62 passing + 2 gated (Postgres/Redis) across 7 test suites
 npm run build     # TypeScript compile -> apps/api/dist
 npm run loadtest  # progressive fan-out + p50/p95/p99 (STAGES=50,100,500,1000,2000...)
 npm run benchmark # loadtest + reproducible performance report with environment metadata
 npm run chaos     # AI-outage degradation test (fallback commentary, moderation policies, outbox)
+node scripts/latency-proxy.mjs   # optional 40±20 ms one-way WAN latency proxy on :4000
+node --import tsx scripts/import-historical.mjs <licensed-deliveries.csv>
 ```
 
 **Dev accounts** (dev only — admin seeding is disabled by default in production):
@@ -110,6 +112,13 @@ All responses are JSON. Protected routes use `Authorization: Bearer <token>`. Fo
 | POST | `/api/matches/:id/what-if` | — | `{runs,wickets,balls,label}` hypothetical scenario, explicitly labelled |
 | GET | `/api/matches/:id/commentary/styles` | — | available commentary styles and languages |
 | GET | `/api/matches/:id/commentary/:seq` | — | cached per-language commentary variants for a ball |
+| GET | `/api/matches/:id/source` | — | provider status, source timestamp, last-updated, feed lag, duplicates/corrections count |
+| GET | `/api/matches/:id/corrections` | — | audit of provider score revisions |
+| GET | `/api/matches/:id/scorecard/full` | — | full batting/bowling cards, partnerships, fall of wickets, extras, over-by-over |
+| POST | `/api/matches/:id/compare` | — | `{playerA,playerB}` phase splits, impact, expected contribution, head-to-head |
+| GET/PUT | `/api/notifications[/preferences]` | fan/admin | alerts feed and user alert preferences |
+| GET/POST/DELETE | `/api/follows` | fan/admin | follow teams, players or matches |
+| GET | `/api/ml/status` | — | active win-probability model, training/evaluation status |
 | GET | `/metrics` | — | Prometheus text counters and gauges |
 | POST | `/api/matches/:id/simulate` | **admin** | force one ball; optional `{runs,batterRuns,wicket,wicketType,extra}` where extra is `wide\|noball\|bye\|legbye\|penalty\|overthrow` |
 | GET | `/api/config` | — | demo id, LLM name and `llmMode`, `dataMode`, `winProbabilityModel`, commentary styles/languages, moderation policy, rate limits |
@@ -128,6 +137,8 @@ All responses are JSON. Protected routes use `Authorization: Bearer <token>`. Fo
 {"type":"innings_end",...} {"type":"innings_break",...} {"type":"innings_start",...}
 {"type":"match_end",...} {"type":"new_cycle",...} {"type":"innings_summary",...}
 {"type":"intelligence",...} {"type":"win_probability",...} {"type":"momentum",...} {"type":"highlights",...}
+{"type":"correction","seq":17,"before":{...},"after":{...},"explanation":"..."}
+{"type":"notification","type":"wicket","title":"WICKET!","body":"..."}
 ```
 
 ---
@@ -207,9 +218,24 @@ Each socket has a bounded outbound queue (64 messages) and a 1 MB `bufferedAmoun
 
 One bounded job per ball **per configured language/style**, cached in `commentary_cache` and broadcast — never one LLM call per fan. Set `COMMENTARY_STYLE=professional|analytical|energetic` and `COMMENTARY_LANGS=en,hi,te`; each variant passes the numeric guard or falls back to a context-aware template in that language.
 
-### 11. Two explicit data modes
+### 11. Real provider adapter and two explicit data modes
 
-`GET /api/config` → `dataMode: "demo" | "external"`. Demo mode runs the built-in simulator with simulated coordinates. External mode (`DATA_MODE=external`, `DATA_PROVIDER_URL`, `DATA_PROVIDER_KEY`) consumes a licensed provider via `src/dataProvider.ts`; if the provider fails, the tick is skipped rather than fabricating a ball. See `docs/DATA_PROVIDERS.md` for Sportmonks/CricAPI/Roanuz evaluation caveats.
+`GET /api/config` → `dataMode: "demo" | "external"`, `provider`.
+
+- **Demo mode:** built-in simulator generates complete matches **and simulated wagon-wheel/pitch-map coordinates**, clearly labelled `"Simulated demo coordinates"` in the UI.
+- **External mode:** `DATA_MODE=external`, `DATA_PROVIDER_URL=https://api.sportmonks.com/v3/cricket`, `SPORTMONKS_API_KEY` — `src/providers/sportmonks.ts` implements the **Sportmonks Cricket API v3** adapter (`mapSportmonksMatch`, `mapSportmonksDelivery`). `src/providerService.ts` provides **external match-ID ↔ internal-ID mapping**, **delivery-ID → seq mapping**, **duplicate-delivery detection** by payload fingerprint, **provider correction handling** (revises the existing ball in place, recomputes subsequent running totals, audits the change and emits a `correction` event — no extra seq), **delayed-feed & outage handling** (status `ok`/`degraded`/`outage`, feed lag, last error, no fabricated balls), and **source timestamp & last-updated** indicators at `/api/matches/:id/source`. See `docs/DATA_PROVIDERS.md` for licensing and coordinate caveats.
+
+### 12. Historical ML training and validation
+
+`apps/api/ml/train_win_probability.py` and `evaluate_baseline.py` train on **licensed historical ball-by-ball CSV** (no synthetic training data), split chronologically by `match_id` to prevent future leakage, and report **Brier score, log loss, accuracy and calibration bins**, comparing the trained model against the `resource-logistic-v2` baseline. `/api/ml/status` reports the active model and evaluation JSON. `scripts/import-historical.mjs` imports historical CSV to populate `historical_matchups`, which are merged into batter-vs-bowler records and explicitly labelled `historical` vs `current_match`.
+
+### 13. Advanced live alerts and personalisation
+
+`src/notifications.ts` generates alerts from wickets, 50/100 milestones, end of overs, final-over situations, major win-probability swings and match results. Users set alert preferences (`GET/PUT /api/notifications/preferences`) and follow teams/players (`GET/POST/DELETE /api/follows`) — persisted in SQLite/Postgres.
+
+### 14. Advanced scorecard, turning-point timeline and player comparison
+
+`GET /api/matches/:id/scorecard/full` returns batting/bowling cards, phase splits, fall of wickets, partnerships, extras breakdown and over-by-over analysis. `GET /api/matches/:id/critical-moments` returns explainable turning points with before/after win probability and the match-situation factors behind the swing. `POST /api/matches/:id/compare` compares two players' impact, strike rate, economy, expected-vs-actual contribution, recent form and head-to-head record.
 
 ---
 
@@ -235,15 +261,18 @@ Production deployment (Docker + Postgres + Redis + TLS) is in `DEPLOYMENT.md`.
 
 ## Tests and performance
 
-`npm test` runs **50 tests** with Node's built-in test runner (all test files pin `LLM_KEY=''` so the suite is deterministic and offline even when `.env` has a live key):
+`npm test` runs **62 passing tests + 2 gated integration tests** across 7 suites with Node's built-in test runner (all test files pin `LLM_KEY=''` so the suite is deterministic and offline even when `.env` has a live key):
 
 - **Unit:** bucket boundaries, 10/3/0 scoring, first-delivery prediction locking, legal-ball overs and run rate, zero-legal-ball run rate, numeric guardrail, player–stat association guard, rule-based moderation, commentary grounding, chat rate limiter.
 - **Contract:** health, signup/login/roles, admin-only simulate, sequenced balls and `since` replay, WebSocket replay order + live delivery, **50 clients receive one ball in <1 s**, prediction lock (including a wide), duplicate prevention and exact scoring, idempotent settlement, snapshot/pagination, outbox drained, chat 429/422/realtime, grounded Ask + refusal, static PWA served.
 - **Cricket edge cases (`cricket.test.mjs`):** first-ball wide and no-ball, 6 legal + 2 wides, run out on a no-ball, boundary + overthrow, byes/leg-byes/penalty/retired-out, team vs bowler wickets, 10-wicket and over-limit innings endings, innings break/target/win/tie/new cycle, concurrent prediction submissions and prediction-vs-delivery race, **>2000-ball replay ordering**, AI provider outage fallback, both moderation failure policies, Ask quota.
 - **Analytics (`analytics.test.mjs`):** win probability bounds and situation sensitivity, momentum and highlights, cached once-per-ball WS events, grounded analyst answers, context-aware chase commentary, wagon-wheel/pitch-map coordinates, Prometheus `/metrics`.
 - **Intelligence (`intelligence.test.mjs`):** engineered features, momentum v2 stability, critical moments, player impact, matchups, hypothetical what-if, structured analyst tools, unified endpoints, cached en/hi/te commentary variants, short-lived WebSocket tickets.
+- **Provider (`provider.test.mjs`):** Sportmonks mapping, external ID mapping, duplicate-delivery detection, score correction with running-total recomputation, outage status, source timestamps, delayed-feed lag, recovery without fabricated balls.
+- **Advanced (`advanced.test.mjs`):** phase splits, expected-vs-actual contribution, explainable turning points, historical CSV import, full scorecard, player comparison, notification preferences/alerts, follows, **Match Analyst evaluation dataset (11/11 factual, 2/2 unsupported refused)**, ML status.
+- **Production (`production.test.mjs`):** outbox/seq recovery, **200-client reconnect storm** with ordered duplicate-free replay; PostgreSQL (`DATABASE_URL_TEST`) and two-instance Redis Pub/Sub (`REDIS_URL_TEST`) integration tests are gated on infrastructure availability.
 
-`npm run loadtest` ramps progressive stages (`STAGES=50,100,500,1000,2000...`) and reports p50/p95/p99 delivery latency, throughput and server memory. Local loopback measurements (see `docs/PERFORMANCE_REPORT.md`): **1,000 clients → p99 67 ms, 0 slow clients closed, RSS 144 MiB**. `npm run benchmark` regenerates the report with OS/Node/network metadata; run `BASE_URL=https://<your-host> STAGES=50,100,500,1000 npm run benchmark` against the deployed link. `npm run chaos` verifies graceful degradation when the LLM is unreachable (ball delivery, fallback commentary, both moderation policies, grounded Ask, outbox drained). **The 100,000-fan figure is an architectural capacity target, not a measured benchmark.**
+`npm run loadtest` ramps progressive stages (`STAGES=50,100,500,1000,2000...`) and reports p50/p95/p99 delivery latency, throughput and server memory. Local loopback measurements (see `docs/PERFORMANCE_REPORT.md`): **1,000 clients → p99 67 ms, 0 slow clients closed, RSS 144 MiB**. `npm run benchmark` regenerates the report with OS/Node/network metadata; run `BASE_URL=https://<your-host> STAGES=50,100,500,1000 npm run benchmark` against the deployed link. `npm run chaos` verifies graceful degradation when the LLM is unreachable (ball delivery, fallback commentary, both moderation policies, grounded Ask, outbox drained). **Realistic-latency test:** `node scripts/latency-proxy.mjs` introduces configurable one-way TCP latency + per-connection jitter; `BASE_URL=http://127.0.0.1:4000 STAGES=50,100,500 npm run loadtest` measured **500 clients at p99 132 ms** through a 40±20 ms one-way proxy. **The 100,000-fan figure is an architectural capacity target, not a measured benchmark.**
 
 ---
 
@@ -257,9 +286,27 @@ Production deployment (Docker + Postgres + Redis + TLS) is in `DEPLOYMENT.md`.
 | Predictions & chat | First-delivery (incl. extras) over locking, atomic lock+insert transaction, one pick per fan per over, 10/3/0 scoring, idempotent `settlements` PK, live leaderboard; chat rate limit 5/10 s, hybrid rules+AI moderation (422), `rules-fallback`/`strict` (503) policies |
 | AI | Live OpenRouter REST adapter (`openrouter/free`) + grounded deterministic fallback, numeric + player–stat association guardrails, tool-based Match Analyst with hypothetical labelling, context-aware multilingual/styled commentary cached once per ball per language, Ask quota, innings summaries |
 | Intelligence engine | Feature engineering, resource-logistic-v2 win probability (+ optional trained model), momentum v2, critical moments, context-aware player impact, batter-vs-bowler matchups, what-if simulator, automatic highlights, wagon wheel, pitch map |
-| Data & training | SQLite WAL local / PostgreSQL production behind one `QueryClient`, live migration helper, optional Redis pub/sub+Streams, `demo` vs `external` provider modes, Python training/calibration pipeline (chronological split, log loss, Brier score, calibration bins) |
-| Deployment & ops | Multi-stage Dockerfile, Compose stack (API + Postgres + Redis), security headers/CSP, TLS reverse-proxy guide, backups/rollback, Prometheus `/metrics`, `/api/stats` diagnostics, simulator lease/watchdog/restart recovery, `npm run chaos` |
-| Quality | Mobile-first accessible PWA (offline scorecard, loading/empty/error states, stale-data banner, voice Ask), 50 automated tests across 4 suites, progressive load testing to 1,000+ clients, reproducible benchmark report |
+| Data & training | SQLite WAL local / PostgreSQL production behind one `QueryClient`, live migration helper, optional Redis pub/sub+Streams, **Sportmonks v3 provider adapter** with ID mapping, duplicates, corrections, outage/delay handling and source timestamps, historical CSV import, Python training + baseline comparison (chronological split, log loss, Brier, calibration) |
+| Intelligence extras | Phase-wise splits, expected-vs-actual contribution, pressure index, explainable turning points, historical matchups, full scorecard, player comparison centre, what-if simulator, alerts + user preferences + follows |
+| Deployment & ops | Multi-stage Dockerfile, Compose stack (API + Postgres + Redis), security headers/CSP, TLS reverse-proxy guide, backups/rollback, Prometheus `/metrics`, `/api/stats` diagnostics, simulator lease/watchdog/restart recovery, `npm run chaos`, latency-proxy load testing |
+| Quality | Mobile-first accessible PWA (offline scorecard, loading/empty/error states, stale-data banner, voice Ask), **62 passing tests + 2 gated integration tests across 7 suites**, 200-client reconnect storm, progressive load testing to 1,000+ clients, analyst evaluation dataset, reproducible benchmark report |
+
+## Honest self-audit (what is real vs. what needs external credentials/data)
+
+| Item | Problem relevance | Implemented in app? | Accuracy / data source | Test | Demonstration |
+|---|---|---|---|---|---|
+| Contract, auth, roles, WS replay | Core | Yes | Stored ball/seq data | Contract suite | `npm test`, live demo |
+| Cricket scoring & lifecycle | Core | Yes | `src/cricket.ts` rules, cycle-scoped DB | 12 cricket tests | `/api/matches/demo/scorecard/full` |
+| Unified Intelligence Engine v2 | High | Yes | Stored deliveries only | Intelligence + analytics suites | Insights tab, `/api/matches/demo/intelligence` |
+| Tool-based Match Analyst + guardrails | High | Yes (live OpenRouter) | SQL-derived facts + tools | 11/11 factual, 2/2 unsupported refused | Ask tab, `/api/matches/demo/ask` |
+| Multilingual styled commentary | Medium | Yes (en/hi/te cached) | Ball + structured match state | `intelligence.test.mjs` | `/api/matches/demo/commentary/styles` |
+| Sportmonks external adapter | High | Yes (adapter + service) | Needs `SPORTMONKS_API_KEY` for real feed; tested against mock Sportmonks HTTP server | `provider.test.mjs` | `DATA_MODE=external`, `/api/matches/demo/source` |
+| Historical ML training & validation | High | Pipeline implemented | **No historical dataset bundled** — train on licensed CSV; baseline `resource-logistic-v2` active until `model.json` supplied | `apps/api/ml/` scripts + `/api/ml/status` | `python apps/api/ml/evaluate_baseline.py --csv <licensed.csv>` |
+| Wagon wheel / pitch map | Medium | Yes | **Simulated in demo mode**, explicitly labelled; replace with licensed tracking data | `analytics.test.mjs` | Insights tab |
+| PostgreSQL & two-instance Redis | High | Code + gated tests ready | Needs `DATABASE_URL_TEST` / `REDIS_URL_TEST` infrastructure | `production.test.mjs` (gated) | `docker compose --profile postgres up -d` + `REDIS_URL` |
+| 100,000-fan capacity | Architecture | Mitigations implemented | **Model, not measured**; measured up to 1,000 clients + latency proxy | `npm run loadtest`, `npm run benchmark` | `docs/PERFORMANCE_REPORT.md` |
+
+**Honest gaps:** no licensed cricket API key or historical dataset is bundled (both require your credentials/data), and PostgreSQL + two-instance Redis tests are gated on infrastructure not present in this local environment. Everything else is implemented, tested and demonstrable now.
 
 ## Walkthrough answers
 

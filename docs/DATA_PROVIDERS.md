@@ -17,8 +17,23 @@ Before selecting a licensed provider, verify their current free quota, delivery 
 
 Do **not** assume a standard live-score API provides wagon-wheel or pitch-map data. If coordinates are absent, hide or disable those visualisations in external mode rather than inventing coordinates.
 
-## Wiring a provider
+## Wiring Sportmonks (implemented adapter)
 
-Set `DATA_MODE=external`, `DATA_PROVIDER_URL=<base>` and `DATA_PROVIDER_KEY=<key>` in `.env` (gitignored). `fetchExternalDelivery()` calls `GET <base>/matches/:id/latest-delivery` and maps the response via `mapExternalDelivery()` in `src/dataProvider.ts`. Adapt that mapper to the chosen provider's schema, including player names, extras, wicket types and any genuine tracking coordinates.
+Set in `.env` (gitignored):
 
-The transactional outbox, sequence allocation, WebSocket replay and all analytics work unchanged on external deliveries because everything consumes the same `balls` table.
+```
+DATA_MODE=external
+DATA_PROVIDER_URL=https://api.sportmonks.com/v3/cricket
+SPORTMONKS_API_KEY=<your-key>
+```
+
+`src/providers/sportmonks.ts` implements `CricketDataProvider` (`/matches`, `/matches/:id/commentary`, `api_token` auth) and maps external match/delivery payloads. `src/providerService.ts` handles:
+
+- **Match ID mapping:** `external_id_map` (`sm-100` → internal `demo`).
+- **Delivery ID → seq mapping:** `provider_deliveries` keyed by `(match_id, external_delivery_id)`.
+- **Duplicate detection:** payload fingerprint; identical retries are ignored and counted.
+- **Corrections:** revised delivery updates the ball in place inside a transaction, recomputes `runs_after/wickets_after/legal_after` for all later balls in that innings, writes a `corrections` audit row, and broadcasts `correction` so clients replace from that seq — no extra ball or double-counted runs.
+- **Delayed feed & outage:** `provider_state` tracks `provider_status` (`ok`/`degraded`/`outage`), `last_source_timestamp`, `last_updated_at`, `feed_lag_ms`, `last_error`, `duplicates_ignored`, `corrections_applied`. On outage the simulator **skips the tick** rather than fabricating deliveries.
+- **Source indicator:** `GET /api/matches/:id/source`; `GET /api/matches/:id/corrections` for the audit trail.
+
+`test/provider.test.mjs` verifies all of the above against a local mock Sportmonks HTTP server. The transactional outbox, sequence allocation, WebSocket replay and intelligence engine work unchanged because external deliveries consume the same `balls` table.
