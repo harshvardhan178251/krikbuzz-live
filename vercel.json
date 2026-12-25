@@ -1,0 +1,16 @@
+{
+  "framework": "null",
+  "functions": {
+    "apps/api/dist/index.js": {
+      "import": "static"
+    }
+  },
+  "routes": [
+    { "src": "/api/(.*)", "dest": "/api/$1" },
+    { "src": "/ws(.*)", "dest": "/api/ws$1" },
+    { "src": "/(.*)", "dest": "/" }
+  ],
+  "crons": [
+    { "path": "/api/simulator/cycle", "schedule": "every 1 minutes" }
+  ]
+}

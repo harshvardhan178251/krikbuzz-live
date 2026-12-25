@@ -62,8 +62,8 @@ const token = login.body.token;
 
 const results = [];
 for (const clients of STAGES) {
-  const balls = await request('GET', '/api/matches/demo/balls?since=0&limit=1');
-  const since = balls.body.balls.at(-1)?.seq ?? 0;
+  const score = await request('GET', '/api/matches/demo/scoreboard');
+  const since = score.body.scoreboard.lastSeq ?? 0;
 
   const conn = await Promise.all(Array.from({ length: clients }, () => openClient(`matchId=demo&since=${since}`)));
   await Promise.all(conn.map((c) => until(() => c.replayDone)));

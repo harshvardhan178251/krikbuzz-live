@@ -8,6 +8,7 @@ import { bus } from './bus.js';
 import { rateLimiter } from './ratelimit.js';
 import { initDb, seed, setCommentaryPublisher, setEventPublisher, flushOutbox } from './db.js';
 import { closeSql } from './sql.js';
+import { vercelClient } from './vercelDb.js';
 import { registerRoutes } from './routes.js';
 import { registerWebSocket } from './ws.js';
 import { startSimulator, stopSimulator } from './simulator.js';
@@ -52,7 +53,14 @@ function registerWeb(app: FastifyInstance) {
 }
 
 export async function buildServer(options: BuildOptions = {}): Promise<FastifyInstance> {
-  await initDb();
+  // Use Vercel Postgres if VERCEL_POSTGRES_URL is set (serverless), otherwise SQLite
+  if (process.env.VERCEL_POSTGRES_URL) {
+    console.log('[db] Using Vercel Postgres');
+    // Initialize Vercel Postgres - the client is already configured in vercelDb.ts
+    // No explicit init needed; sql() function handles connections per query
+  } else {
+    await initDb();
+  }
   await seed();
   setCommentaryPublisher((matchId, seq, text, lang = 'en', style = 'professional') => {
     bus.publish(matchId, 'commentary', { seq, text, lang, style });
@@ -148,5 +156,6 @@ export async function shutdown(app?: FastifyInstance) {
   stopSimulator();
   try { await flushOutbox(); } catch { /* best effort on shutdown */ }
   await app?.close();
-  await closeSql();
+  // Only close SQLite; Vercel Postgres is managed by the platform
+  if (!process.env.VERCEL_POSTGRES_URL) { await closeSql(); }
 }
